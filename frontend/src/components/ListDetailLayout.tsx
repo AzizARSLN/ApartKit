@@ -30,15 +30,15 @@ export function ListDetailLayout({
   detail,
   listTitle = "Liste",
   detailTitle,
-  sidebarWidthClassName = "lg:w-[300px]",
+  sidebarWidthClassName = "lg:w-[260px]",
 }: ListDetailLayoutProps) {
   return (
-    <div className="space-y-4">
+    <div className="w-full space-y-4">
       <header className="rise flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
         <div>
           {badge ? <p className="badge mb-3">{badge}</p> : null}
           <h1 className="text-2xl md:text-3xl">{title}</h1>
-          {subtitle ? <p className="muted mt-2 max-w-2xl">{subtitle}</p> : null}
+          {subtitle ? <p className="muted mt-1">{subtitle}</p> : null}
         </div>
         {headerActions ? <div className="flex flex-wrap gap-2">{headerActions}</div> : null}
       </header>
@@ -48,7 +48,7 @@ export function ListDetailLayout({
           className={`surface p-3 space-y-3 rise w-full ${sidebarWidthClassName} lg:sticky lg:top-4`}
         >
           <h2 className="text-sm font-semibold px-1">{listTitle}</h2>
-          <div className="max-h-[52vh] overflow-auto space-y-1 pr-1">{list}</div>
+          <div className="max-h-[calc(100vh-14rem)] overflow-auto space-y-1 pr-1">{list}</div>
           {filters ? (
             <div className="border-t border-[var(--line)] pt-3 space-y-2">
               <p className="text-xs font-semibold uppercase tracking-wide muted px-1">Filtre</p>

@@ -7,6 +7,7 @@ import { AnnouncementsPage, DecisionsPage } from "./pages/CommunicationPages";
 import { DashboardPage } from "./pages/DashboardPage";
 import { FuelPage } from "./pages/FuelPage";
 import { LoginPage } from "./pages/LoginPage";
+import { ParkingPage } from "./pages/ParkingPage";
 import { UnitsPage } from "./pages/ManagementPages";
 import { ResidentsPage } from "./pages/ResidentsPage";
 import { ExpensesPage } from "./pages/MorePages";
@@ -33,6 +34,7 @@ export function App() {
           <Route path="/management/residents" element={<ResidentsPage />} />
           <Route path="/management/employees" element={<PersonnelPage />} />
           <Route path="/operations/tickets" element={<TicketsPage />} />
+          <Route path="/operations/parking" element={<ParkingPage />} />
           <Route path="/operations/fuel" element={<FuelPage />} />
           <Route path="/communication/announcements" element={<AnnouncementsPage />} />
           <Route path="/communication/decisions" element={<DecisionsPage />} />

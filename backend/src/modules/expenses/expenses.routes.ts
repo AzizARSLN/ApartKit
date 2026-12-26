@@ -1,6 +1,11 @@
-import { and, desc, eq } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { createReadStream, existsSync } from "node:fs";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { and, desc, eq, gte, lte, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import { loadEnv } from "../../config/env.js";
 import { db, pool } from "../../db/client.js";
 import { expenseCategories, expenses, suppliers } from "../../db/schema/index.js";
 import { writeAudit } from "../../shared/audit/audit.js";
@@ -17,8 +22,8 @@ const SupplierSchema = z.object({
 });
 
 const ExpenseCategorySchema = z.object({
-  code: z.string().min(1).max(64),
-  name: z.string().min(1).max(200),
+  code: z.string().trim().min(1).max(64),
+  name: z.string().trim().min(1).max(200),
 });
 
 const CreateExpenseSchema = z.object({
@@ -26,9 +31,10 @@ const CreateExpenseSchema = z.object({
   expenseDate: z.coerce.date(),
   categoryId: z.number().int().positive(),
   supplierId: z.number().int().positive().optional().nullable(),
+  title: z.string().trim().max(255).optional().nullable(),
   amount: MoneyStringSchema,
   taxAmount: MoneyStringSchema.optional().default("0"),
-  paymentStatus: z.enum(["UNPAID", "PARTIAL", "PAID"]).default("UNPAID"),
+  paymentStatus: z.enum(["UNPAID", "PARTIAL", "PAID"]).default("PAID"),
   bankAccountId: z.number().int().positive().optional().nullable(),
   cashAccountId: z.number().int().positive().optional().nullable(),
   period: z.string().regex(/^\d{4}-\d{2}$/).optional().nullable(),
@@ -38,9 +44,39 @@ const CreateExpenseSchema = z.object({
 
 const UpdateExpenseSchema = z.object({
   categoryId: z.number().int().positive(),
+  expenseDate: z.coerce.date().optional(),
+  title: z.string().trim().max(255).optional().nullable(),
   amount: MoneyStringSchema,
   description: z.string().max(2000).optional().nullable(),
 });
+
+const ALLOWED_EXTENSIONS = new Set([
+  ".pdf",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".xlsx",
+  ".xls",
+  ".csv",
+  ".doc",
+  ".docx",
+]);
+
+function derivePeriod(date: Date): string {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+}
+
+function expensesUploadDir(): string {
+  const env = loadEnv();
+  return path.resolve(env.UPLOAD_DIR, "expenses");
+}
+
+function sanitizeFileName(name: string): string {
+  return path.basename(name).replace(/[\r\n"]/g, "_").slice(0, 200) || "belge";
+}
 
 export async function expenseRoutes(app: FastifyInstance): Promise<void> {
   app.get(
@@ -76,6 +112,7 @@ export async function expenseRoutes(app: FastifyInstance): Promise<void> {
     },
   );
 
+  // Gider Grupları (expense_category)
   app.get(
     "/expense-categories",
     { preHandler: [authenticate, requirePermission(Permission.EXPENSE_WRITE)] },
@@ -85,7 +122,7 @@ export async function expenseRoutes(app: FastifyInstance): Promise<void> {
         .select()
         .from(expenseCategories)
         .where(eq(expenseCategories.tenantId, tenantId))
-        .orderBy(expenseCategories.code);
+        .orderBy(expenseCategories.name);
     },
   );
 
@@ -99,11 +136,57 @@ export async function expenseRoutes(app: FastifyInstance): Promise<void> {
         .insert(expenseCategories)
         .values({
           tenantId,
-          code: body.code.toUpperCase(),
+          code: body.code.toUpperCase().replace(/\s+/g, "_"),
           name: body.name,
         })
         .returning();
       return created;
+    },
+  );
+
+  app.patch(
+    "/expense-categories/:id",
+    { preHandler: [authenticate, requirePermission(Permission.EXPENSE_WRITE)] },
+    async (request) => {
+      const tenantId = getTenantId(request);
+      const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+      const body = ExpenseCategorySchema.parse(request.body);
+      const [updated] = await db
+        .update(expenseCategories)
+        .set({
+          code: body.code.toUpperCase().replace(/\s+/g, "_"),
+          name: body.name,
+        })
+        .where(and(eq(expenseCategories.id, id), eq(expenseCategories.tenantId, tenantId)))
+        .returning();
+      if (!updated) throw new AppError("NOT_FOUND", "Gider grubu bulunamadı.", 404);
+      return updated;
+    },
+  );
+
+  app.delete(
+    "/expense-categories/:id",
+    { preHandler: [authenticate, requirePermission(Permission.EXPENSE_WRITE)] },
+    async (request) => {
+      const tenantId = getTenantId(request);
+      const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+      const [usage] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(expenses)
+        .where(and(eq(expenses.categoryId, id), eq(expenses.tenantId, tenantId)));
+      if ((usage?.count ?? 0) > 0) {
+        throw new AppError(
+          "GROUP_IN_USE",
+          "Bu gider grubuna bağlı gider kayıtları var, silinemez.",
+          409,
+        );
+      }
+      const [deleted] = await db
+        .delete(expenseCategories)
+        .where(and(eq(expenseCategories.id, id), eq(expenseCategories.tenantId, tenantId)))
+        .returning();
+      if (!deleted) throw new AppError("NOT_FOUND", "Gider grubu bulunamadı.", 404);
+      return { ok: true, id: deleted.id };
     },
   );
 
@@ -116,12 +199,18 @@ export async function expenseRoutes(app: FastifyInstance): Promise<void> {
         .object({
           siteId: z.coerce.number().int().positive().optional(),
           period: z.string().regex(/^\d{4}-\d{2}$/).optional(),
+          categoryId: z.coerce.number().int().positive().optional(),
+          fromDate: z.string().optional(),
+          toDate: z.string().optional(),
         })
         .parse(request.query);
 
       const conditions = [eq(expenses.tenantId, tenantId)];
       if (query.siteId) conditions.push(eq(expenses.siteId, query.siteId));
       if (query.period) conditions.push(eq(expenses.period, query.period));
+      if (query.categoryId) conditions.push(eq(expenses.categoryId, query.categoryId));
+      if (query.fromDate) conditions.push(gte(expenses.expenseDate, new Date(`${query.fromDate}T00:00:00.000Z`)));
+      if (query.toDate) conditions.push(lte(expenses.expenseDate, new Date(`${query.toDate}T23:59:59.999Z`)));
 
       const rows = await db
         .select({
@@ -131,11 +220,15 @@ export async function expenseRoutes(app: FastifyInstance): Promise<void> {
           categoryId: expenses.categoryId,
           categoryCode: expenseCategories.code,
           categoryName: expenseCategories.name,
+          title: expenses.title,
           amount: expenses.amount,
           paymentStatus: expenses.paymentStatus,
           bankTransactionId: expenses.bankTransactionId,
           period: expenses.period,
           description: expenses.description,
+          documentName: expenses.documentName,
+          documentMime: expenses.documentMime,
+          documentPath: expenses.documentPath,
           status: expenses.status,
           createdAt: expenses.createdAt,
         })
@@ -144,7 +237,10 @@ export async function expenseRoutes(app: FastifyInstance): Promise<void> {
         .where(and(...conditions))
         .orderBy(desc(expenses.expenseDate), desc(expenses.id));
 
-      return rows;
+      return rows.map(({ documentPath, ...rest }) => ({
+        ...rest,
+        hasDocument: Boolean(documentPath),
+      }));
     },
   );
 
@@ -200,7 +296,7 @@ export async function expenseRoutes(app: FastifyInstance): Promise<void> {
         .from(expenseCategories)
         .where(and(eq(expenseCategories.id, body.categoryId), eq(expenseCategories.tenantId, tenantId)))
         .limit(1);
-      if (!category) throw new AppError("NOT_FOUND", "Gider kategorisi bulunamadı.", 404);
+      if (!category) throw new AppError("NOT_FOUND", "Gider grubu bulunamadı.", 404);
 
       if (body.supplierId != null) {
         const [supplier] = await db
@@ -211,6 +307,8 @@ export async function expenseRoutes(app: FastifyInstance): Promise<void> {
         if (!supplier) throw new AppError("NOT_FOUND", "Tedarikçi bulunamadı.", 404);
       }
 
+      const period = body.period ?? derivePeriod(body.expenseDate);
+
       const [created] = await db
         .insert(expenses)
         .values({
@@ -219,12 +317,13 @@ export async function expenseRoutes(app: FastifyInstance): Promise<void> {
           expenseDate: body.expenseDate,
           categoryId: body.categoryId,
           supplierId: body.supplierId ?? null,
+          title: body.title ?? null,
           amount: body.amount,
           taxAmount: body.taxAmount,
           paymentStatus: body.paymentStatus,
           bankAccountId: body.bankAccountId ?? null,
           cashAccountId: body.cashAccountId ?? null,
-          period: body.period ?? null,
+          period,
           invoiceNumber: body.invoiceNumber ?? null,
           description: body.description ?? null,
           status: "POSTED",
@@ -271,12 +370,16 @@ export async function expenseRoutes(app: FastifyInstance): Promise<void> {
           and(eq(expenseCategories.id, body.categoryId), eq(expenseCategories.tenantId, tenantId)),
         )
         .limit(1);
-      if (!category) throw new AppError("NOT_FOUND", "Gider kategorisi bulunamadı.", 404);
+      if (!category) throw new AppError("NOT_FOUND", "Gider grubu bulunamadı.", 404);
 
+      const nextDate = body.expenseDate ?? existing.expenseDate;
       const [updated] = await db
         .update(expenses)
         .set({
           categoryId: body.categoryId,
+          expenseDate: nextDate,
+          period: derivePeriod(nextDate),
+          title: body.title !== undefined ? body.title ?? null : existing.title,
           amount: body.amount,
           description: body.description ?? null,
         })
@@ -295,6 +398,140 @@ export async function expenseRoutes(app: FastifyInstance): Promise<void> {
       });
 
       return updated;
+    },
+  );
+
+  // POST /expenses/:id/document (multipart upload)
+  app.post(
+    "/expenses/:id/document",
+    { preHandler: [authenticate, requirePermission(Permission.EXPENSE_WRITE)] },
+    async (request) => {
+      const tenantId = getTenantId(request);
+      const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+
+      const [existing] = await db
+        .select()
+        .from(expenses)
+        .where(and(eq(expenses.id, id), eq(expenses.tenantId, tenantId)))
+        .limit(1);
+      if (!existing) throw new AppError("NOT_FOUND", "Gider bulunamadı.", 404);
+
+      const file = await request.file();
+      if (!file) throw new AppError("FILE_REQUIRED", "Belge dosyası seçilmedi.", 400);
+
+      const originalName = sanitizeFileName(file.filename);
+      const ext = path.extname(originalName).toLowerCase();
+      if (!ALLOWED_EXTENSIONS.has(ext)) {
+        throw new AppError(
+          "UNSUPPORTED_FILE_TYPE",
+          "Desteklenmeyen dosya türü. PDF, PNG, JPG, WEBP, XLSX, DOC/DOCX yükleyebilirsiniz.",
+          400,
+        );
+      }
+
+      const buffer = await file.toBuffer();
+      const dir = expensesUploadDir();
+      await mkdir(dir, { recursive: true });
+      const storedName = `${tenantId}_${id}_${randomUUID()}${ext}`;
+      const fullPath = path.join(dir, storedName);
+      await writeFile(fullPath, buffer);
+
+      // Remove old file if present
+      if (existing.documentPath) {
+        const oldPath = path.join(dir, path.basename(existing.documentPath));
+        if (existsSync(oldPath)) {
+          await unlink(oldPath).catch(() => undefined);
+        }
+      }
+
+      const [updated] = await db
+        .update(expenses)
+        .set({
+          documentPath: storedName,
+          documentName: originalName,
+          documentMime: file.mimetype || "application/octet-stream",
+        })
+        .where(and(eq(expenses.id, id), eq(expenses.tenantId, tenantId)))
+        .returning();
+
+      await writeAudit(db, {
+        tenantId,
+        siteId: existing.siteId,
+        userId: request.authUser.id,
+        action: "EXPENSE_DOCUMENT_UPLOAD",
+        entityType: "expense",
+        entityId: id,
+        newData: { documentName: originalName, size: buffer.length },
+      });
+
+      return {
+        id: updated.id,
+        documentName: updated.documentName,
+        documentMime: updated.documentMime,
+        hasDocument: true,
+      };
+    },
+  );
+
+  // GET /expenses/:id/document (authenticated download/preview)
+  app.get(
+    "/expenses/:id/document",
+    { preHandler: [authenticate, requirePermission(Permission.EXPENSE_WRITE)] },
+    async (request, reply) => {
+      const tenantId = getTenantId(request);
+      const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+
+      const [existing] = await db
+        .select()
+        .from(expenses)
+        .where(and(eq(expenses.id, id), eq(expenses.tenantId, tenantId)))
+        .limit(1);
+      if (!existing || !existing.documentPath) {
+        throw new AppError("DOCUMENT_NOT_FOUND", "Gider belgesi bulunamadı.", 404);
+      }
+
+      const fullPath = path.join(expensesUploadDir(), path.basename(existing.documentPath));
+      if (!existsSync(fullPath)) {
+        throw new AppError("DOCUMENT_MISSING", "Belge dosyası sunucuda bulunamadı.", 404);
+      }
+
+      reply.header("Content-Type", existing.documentMime || "application/octet-stream");
+      reply.header(
+        "Content-Disposition",
+        `inline; filename="${sanitizeFileName(existing.documentName ?? "belge")}"`,
+      );
+      return reply.send(createReadStream(fullPath));
+    },
+  );
+
+  // DELETE /expenses/:id/document
+  app.delete(
+    "/expenses/:id/document",
+    { preHandler: [authenticate, requirePermission(Permission.EXPENSE_WRITE)] },
+    async (request) => {
+      const tenantId = getTenantId(request);
+      const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+
+      const [existing] = await db
+        .select()
+        .from(expenses)
+        .where(and(eq(expenses.id, id), eq(expenses.tenantId, tenantId)))
+        .limit(1);
+      if (!existing) throw new AppError("NOT_FOUND", "Gider bulunamadı.", 404);
+
+      if (existing.documentPath) {
+        const oldPath = path.join(expensesUploadDir(), path.basename(existing.documentPath));
+        if (existsSync(oldPath)) {
+          await unlink(oldPath).catch(() => undefined);
+        }
+      }
+
+      await db
+        .update(expenses)
+        .set({ documentPath: null, documentName: null, documentMime: null })
+        .where(and(eq(expenses.id, id), eq(expenses.tenantId, tenantId)));
+
+      return { ok: true };
     },
   );
 

@@ -21,7 +21,7 @@ const LoginSchema = z.object({
     .refine(
       (v) =>
         z.string().email().safeParse(v).success ||
-        /^[^\s@]+@localhost$/i.test(v) ||
+        /^[^\s@]+@(localhost|local)$/i.test(v) ||
         /^[^\s@]+@[^\s@]+\.[^\s@]+$/i.test(v),
       "Geçersiz e-posta",
     ),

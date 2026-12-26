@@ -13,6 +13,7 @@ import { billingRoutes } from "./modules/billing/billing.routes.js";
 import { decisionRoutes } from "./modules/decisions/decisions.routes.js";
 import { expenseRoutes } from "./modules/expenses/expenses.routes.js";
 import { operationsRoutes } from "./modules/operations/operations.routes.js";
+import { parkingRoutes } from "./modules/parking/parking.routes.js";
 import { paymentRoutes } from "./modules/payments/payments.routes.js";
 import { personnelRoutes } from "./modules/personnel/personnel.routes.js";
 import { reportRoutes } from "./modules/reports/reports.routes.js";
@@ -111,6 +112,7 @@ export async function buildApp() {
       await api.register(reportRoutes);
       await api.register(personnelRoutes);
       await api.register(operationsRoutes);
+      await api.register(parkingRoutes);
       await api.register(auditRoutes);
       await api.register(decisionRoutes);
     },

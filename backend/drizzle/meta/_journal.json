@@ -71,6 +71,20 @@
       "when": 1757305200000,
       "tag": "0009_board_decision",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1757400000000,
+      "tag": "0010_parking",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1757500000000,
+      "tag": "0011_expense_title_doc",
+      "breakpoints": true
     }
   ]
 }

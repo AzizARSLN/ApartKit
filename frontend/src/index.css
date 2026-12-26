@@ -359,8 +359,9 @@ table.data tbody tr.is-selected:hover {
 }
 
 .report-editor {
-  max-width: 1280px;
-  height: calc(100vh - 2rem);
+  max-width: none;
+  width: calc(100vw - 1.5rem);
+  height: calc(100vh - 1.5rem);
 }
 
 .report-editor-body {
@@ -480,12 +481,14 @@ table.data tbody tr.is-selected:hover {
 
 .app-main {
   min-width: 0;
-  padding: 1.25rem 1rem 3rem;
+  width: 100%;
+  padding: 1rem 1rem 2.5rem;
 }
 
 .page {
-  max-width: 1320px;
-  margin: 0 auto;
+  width: 100%;
+  max-width: none;
+  margin: 0;
   display: flex;
   flex-direction: column;
   gap: 1rem;
@@ -493,8 +496,9 @@ table.data tbody tr.is-selected:hover {
 
 .dash {
   --chart-1: var(--muted);
-  gap: 2.25rem;
-  max-width: 1080px;
+  gap: 2rem;
+  max-width: none;
+  width: 100%;
 }
 
 .dash-header {
@@ -825,7 +829,16 @@ table.data tbody tr.is-selected:hover {
 @media (min-width: 1024px) {
   .app-shell {
     display: grid;
-    grid-template-columns: 248px minmax(0, 1fr);
+    grid-template-columns: 232px minmax(0, 1fr);
+    transition: grid-template-columns 180ms ease;
+  }
+
+  .app-shell.is-collapsed {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-shell.is-collapsed .app-sidebar {
+    display: none;
   }
 
   .app-sidebar {
@@ -850,8 +863,17 @@ table.data tbody tr.is-selected:hover {
   }
 
   .app-main {
-    padding: 1.75rem 2rem 3rem;
+    padding: 1.25rem 1.5rem 2.5rem;
   }
+}
+
+.expand-sidebar-btn {
+  position: fixed;
+  left: 0.75rem;
+  bottom: 0.75rem;
+  z-index: 40;
+  box-shadow: var(--shadow);
+  background: var(--surface-solid);
 }
 
 @media (max-width: 1023px) {
