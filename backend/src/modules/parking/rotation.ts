@@ -36,6 +36,20 @@ export type RotationRequest = {
   priority: "NORMAL" | "DISABLED";
 };
 
+/** Yöneticinin elle yaptığı tahsis; dağıtım bunlara dokunmaz. */
+export type RotationPinned = {
+  spotId: number;
+  spotNo: string;
+  area: ParkingArea;
+  unitId: number;
+  requestId: number | null;
+  vehicleType: string;
+  plate: string | null;
+  vehicleModel: string | null;
+  previousArea: "COVERED" | "OPEN" | "NONE" | null;
+  note: string | null;
+};
+
 export type PlannedAssignment = {
   spotId: number;
   spotNo: string;
@@ -52,7 +66,8 @@ export type PlannedAssignment = {
 };
 
 export type WaitlistedRequest = {
-  requestId: number;
+  /** Talep vermeden önceki yıldan gelen daire için null. */
+  requestId: number | null;
   unitId: number;
   unitNo: string;
   requestedArea: ParkingArea;
@@ -106,27 +121,54 @@ function compareSpots(a: RotationSpot, b: RotationSpot): number {
   return a.spotNo.localeCompare(b.spotNo, "tr", { numeric: true });
 }
 
+/** Engelli, şarj ve motosiklet yerleri yalnızca uygun araca verilir. */
+export function spotSuits(spotType: SpotType, vehicleType: string, priority: "NORMAL" | "DISABLED"): boolean {
+  if (spotType === "DISABLED") return priority === "DISABLED";
+  if (spotType === "EV") return vehicleType === "ELECTRIC";
+  if (spotType === "MOTORCYCLE") return vehicleType === "MOTORCYCLE";
+  return true;
+}
+
 export function computeParkingRotation(params: {
   startUnitNo: string;
   spots: RotationSpot[];
   units: RotationUnit[];
   previousAssignments: RotationPreviousAssignment[];
   requests: RotationRequest[];
+  pinned?: RotationPinned[];
 }): RotationPlanResult {
-  const { startUnitNo, spots, units, previousAssignments, requests } = params;
+  const { startUnitNo, spots, units, previousAssignments, requests, pinned = [] } = params;
   const unitMap = new Map(units.map((u) => [u.id, u]));
   const unitNoOf = (id: number) => unitMap.get(id)?.unitNo ?? String(id);
+  const byRotation = (a: { unitId: number }, b: { unitId: number }) =>
+    compareByRotation(unitNoOf(a.unitId), unitNoOf(b.unitId), startUnitNo);
 
   const coveredSpots = spots.filter((s) => s.zoneType === "COVERED").sort(compareSpots);
   const openSpots = spots.filter((s) => s.zoneType === "OPEN").sort(compareSpots);
-  const freeCovered = new Map(coveredSpots.map((s) => [s.id, s]));
-  const freeOpen = new Map(openSpots.map((s) => [s.id, s]));
+  const pinnedSpotIds = new Set(pinned.map((p) => p.spotId));
+  const free: Record<ParkingArea, Map<number, RotationSpot>> = {
+    COVERED: new Map(coveredSpots.filter((s) => !pinnedSpotIds.has(s.id)).map((s) => [s.id, s])),
+    OPEN: new Map(openSpots.filter((s) => !pinnedSpotIds.has(s.id)).map((s) => [s.id, s])),
+  };
 
-  const assignments: PlannedAssignment[] = [];
+  const assignments: PlannedAssignment[] = pinned.map((p) => ({
+    spotId: p.spotId,
+    spotNo: p.spotNo,
+    area: p.area,
+    unitId: p.unitId,
+    unitNo: unitNoOf(p.unitId),
+    requestId: p.requestId,
+    vehicleType: p.vehicleType,
+    plate: p.plate,
+    vehicleModel: p.vehicleModel,
+    previousArea: p.previousArea ?? "NONE",
+    rotationAction: "MANUAL" as const,
+    note: p.note ?? "Elle tahsis",
+  }));
   const waitlist: WaitlistedRequest[] = [];
-  const assignedUnitIds = new Set<number>();
+  const assignedUnitIds = new Set(pinned.map((p) => p.unitId));
 
-  // Deduplicate previous assignment by unit (prefer COVERED if duplicate)
+  // Daire başına tek önceki yer (kapalı öncelikli)
   const prevByUnit = new Map<number, RotationPreviousAssignment>();
   for (const prev of previousAssignments) {
     const existing = prevByUnit.get(prev.unitId);
@@ -135,41 +177,50 @@ export function computeParkingRotation(params: {
     }
   }
 
-  // Deduplicate requests by unit (latest priority: DISABLED > earliest date)
+  // Engelli önceliği, ardından rotasyon sırası, aynı dairede en eski talep
   const sortedRequests = [...requests].sort((a, b) => {
     if (a.priority !== b.priority) return a.priority === "DISABLED" ? -1 : 1;
-    const cmp = compareByRotation(unitNoOf(a.unitId), unitNoOf(b.unitId), startUnitNo);
-    if (cmp !== 0) return cmp;
-    return a.requestDate.localeCompare(b.requestDate);
+    return byRotation(a, b) || a.requestDate.localeCompare(b.requestDate);
   });
 
-  const pickSpot = (
-    pool: Map<number, RotationSpot>,
-    preferredSpotId?: number | null,
-    preferType?: SpotType,
+  // Dağıtım daire başına bir yer verir; dairenin ilk talebi esas alınır.
+  const reqByUnit = new Map<number, RotationRequest>();
+  for (const req of sortedRequests) {
+    if (!reqByUnit.has(req.unitId)) reqByUnit.set(req.unitId, req);
+  }
+  const mainRequests = [...reqByUnit.values()];
+
+  /** Önceki yılın sahibi hâlâ yerleşmemişse o yer "tutulu" sayılır. */
+  const holderOf = (spotId: number): RotationPreviousAssignment | undefined =>
+    [...prevByUnit.values()].find((p) => p.spotId === spotId && !assignedUnitIds.has(p.unitId));
+
+  const take = (
+    area: ParkingArea,
+    who: { unitId: number; vehicleType: string; priority: "NORMAL" | "DISABLED" },
+    options: { own?: number | null; allowHeld: boolean },
   ): RotationSpot | null => {
-    if (preferredSpotId && pool.has(preferredSpotId)) {
-      const s = pool.get(preferredSpotId)!;
-      pool.delete(s.id);
-      return s;
+    const pool = free[area];
+    const own = options.own ? pool.get(options.own) : undefined;
+    if (own) {
+      pool.delete(own.id);
+      return own;
     }
-    if (preferType) {
-      for (const s of pool.values()) {
-        if (s.spotType === preferType) {
-          pool.delete(s.id);
-          return s;
-        }
-      }
-    }
-    const first = pool.values().next().value as RotationSpot | undefined;
-    if (first) {
-      pool.delete(first.id);
-      return first;
-    }
-    return null;
+    const suitable = [...pool.values()].filter((s) => spotSuits(s.spotType, who.vehicleType, who.priority));
+    // Önce araca özel yer, sonra standart
+    const ordered = [
+      ...suitable.filter((s) => s.spotType !== "STANDARD"),
+      ...suitable.filter((s) => s.spotType === "STANDARD"),
+    ];
+    const isHeld = (s: RotationSpot) => {
+      const holder = holderOf(s.id);
+      return holder !== undefined && holder.unitId !== who.unitId;
+    };
+    const pick = ordered.find((s) => !isHeld(s)) ?? (options.allowHeld ? ordered[0] : undefined);
+    if (!pick) return null;
+    pool.delete(pick.id);
+    return pick;
   };
 
-  // Helper to record assignment
   const assign = (p: {
     spot: RotationSpot;
     unitId: number;
@@ -195,170 +246,190 @@ export function computeParkingRotation(params: {
     });
   };
 
-  // 1) Accessibility / DISABLED priority first
-  for (const req of sortedRequests) {
+  const putOnWaitlist = (
+    unitId: number,
+    request: RotationRequest | null,
+    requestedArea: ParkingArea,
+    reason: string,
+  ) => {
+    waitlist.push({
+      requestId: request?.id ?? null,
+      unitId,
+      unitNo: unitNoOf(unitId),
+      requestedArea,
+      plate: request?.plate ?? prevByUnit.get(unitId)?.plate ?? "",
+      reason,
+    });
+  };
+
+  const profile = (unitId: number) => {
+    const req = reqByUnit.get(unitId);
+    return {
+      unitId,
+      vehicleType: req?.vehicleType ?? prevByUnit.get(unitId)?.vehicleType ?? "AUTOMOBILE",
+      priority: req?.priority ?? ("NORMAL" as const),
+    };
+  };
+
+  // 1) Engelli önceliği
+  for (const req of mainRequests) {
     if (req.priority !== "DISABLED" || assignedUnitIds.has(req.unitId)) continue;
     const prev = prevByUnit.get(req.unitId);
-    const pool = req.requestedArea === "COVERED" ? freeCovered : freeOpen;
-    const spot = pickSpot(pool, prev?.area === req.requestedArea ? prev.spotId : null, "DISABLED");
-    if (spot) {
-      const prevArea = prev?.area ?? req.currentArea;
-      const action: RotationAction =
-        prevArea === spot.zoneType
-          ? "KEPT"
-          : prevArea === "NONE"
-            ? "NEW"
-            : spot.zoneType === "COVERED"
-              ? "MOVED_IN"
-              : "MOVED_OUT";
-      assign({ spot, unitId: req.unitId, request: req, prev, action, note: "Engelli önceliği" });
-    }
+    const spot = take(req.requestedArea, req, {
+      own: prev?.area === req.requestedArea ? prev.spotId : null,
+      allowHeld: true,
+    });
+    if (!spot) continue;
+    const prevArea = prev?.area ?? req.currentArea;
+    const action: RotationAction =
+      prevArea === spot.zoneType
+        ? "KEPT"
+        : prevArea === "NONE"
+          ? "NEW"
+          : spot.zoneType === "COVERED"
+            ? "MOVED_IN"
+            : "MOVED_OUT";
+    assign({ spot, unitId: req.unitId, request: req, prev, action, note: "Engelli önceliği" });
   }
 
-  // Request lookup by unit (non-assigned)
-  const reqByUnit = new Map<number, RotationRequest>();
-  for (const req of sortedRequests) {
-    if (!assignedUnitIds.has(req.unitId) && !reqByUnit.has(req.unitId)) {
-      reqByUnit.set(req.unitId, req);
+  // 2) Önceki yıl kapalıda olanlar: açık isteyenler çıkar, yeri kalmayanlar açığa geçer
+  const toMoveOut: Array<{ prev: RotationPreviousAssignment; reason: string }> = [];
+  let holders: RotationPreviousAssignment[] = [];
+  for (const prev of [...prevByUnit.values()].filter((p) => p.area === "COVERED").sort(byRotation)) {
+    if (assignedUnitIds.has(prev.unitId)) continue;
+    if (reqByUnit.get(prev.unitId)?.requestedArea === "OPEN") {
+      toMoveOut.push({ prev, reason: "Açık otopark talebi" });
+    } else if (!free.COVERED.has(prev.spotId)) {
+      const spot = take("COVERED", profile(prev.unitId), { allowHeld: false });
+      if (spot) {
+        assign({
+          spot,
+          unitId: prev.unitId,
+          request: reqByUnit.get(prev.unitId) ?? null,
+          prev,
+          action: "KEPT",
+          note: "Kapalıda devam, yer numarası değişti",
+        });
+      } else {
+        toMoveOut.push({ prev, reason: "Önceki yeri kullanılamıyor" });
+      }
+    } else {
+      holders.push(prev);
     }
   }
+  const leaving = new Set(toMoveOut.map((m) => m.prev.unitId));
 
-  // Previous covered holders sorted circularly from startUnitNo
-  const prevCoveredUnits = [...prevByUnit.values()]
-    .filter((p) => p.area === "COVERED" && !assignedUnitIds.has(p.unitId))
-    .sort((a, b) => compareByRotation(unitNoOf(a.unitId), unitNoOf(b.unitId), startUnitNo));
-
-  // Units currently OUTSIDE/NONE requesting COVERED, sorted circularly from startUnitNo
-  const incomingCoveredRequests = sortedRequests.filter(
+  // 3) Kapalı isteyenler: önce boş yer, yoksa başlangıç dairesinden itibaren sıradaki yer boşalır
+  const incoming = mainRequests.filter(
     (req) =>
       !assignedUnitIds.has(req.unitId) &&
       req.requestedArea === "COVERED" &&
       prevByUnit.get(req.unitId)?.area !== "COVERED",
   );
-
-  // 2) Previous covered holders who explicitly asked to move OPEN go out first
-  const toMoveOut: Array<{ prev: RotationPreviousAssignment; reason: string }> = [];
-  const remainingPrevCovered: RotationPreviousAssignment[] = [];
-
-  for (const prev of prevCoveredUnits) {
-    const req = reqByUnit.get(prev.unitId);
-    if (req && req.requestedArea === "OPEN") {
-      toMoveOut.push({ prev, reason: "Açık otopark talebi" });
-    } else {
-      remainingPrevCovered.push(prev);
-    }
-  }
-
-  // Calculate how many covered spots must be freed for incoming requests.
-  // freeCovered still holds spots occupied by previous covered holders (not yet assigned).
-  const trulyEmptyCovered = Math.max(0, freeCovered.size - remainingPrevCovered.length);
-  const needToRotateOut = Math.max(0, incomingCoveredRequests.length - trulyEmptyCovered);
-
-  // Move out previous covered holders starting from startUnitNo
-  const rotateOutSlice = remainingPrevCovered.slice(0, needToRotateOut);
-  const keepCoveredSlice = remainingPrevCovered.slice(needToRotateOut);
-
-  for (const prev of rotateOutSlice) {
-    toMoveOut.push({ prev, reason: `Yıllık rotasyon (${startUnitNo} nolu daireden başlayan sıra)` });
-  }
-
-  // Free the covered spots? They are already in freeCovered (since we haven't removed them yet).
-  // 3) Keep covered holders who are NOT rotating out
-  for (const prev of keepCoveredSlice) {
-    if (assignedUnitIds.has(prev.unitId)) continue;
-    const req = reqByUnit.get(prev.unitId) ?? null;
-    const spot = pickSpot(freeCovered, prev.spotId, req?.vehicleType === "ELECTRIC" ? "EV" : undefined);
-    if (spot) {
-      assign({ spot, unitId: prev.unitId, request: req, prev, action: "KEPT", note: "Kapalıda devam" });
-    }
-  }
-
-  // 4) Move incoming covered requests INTO freed covered spots
-  for (const req of incomingCoveredRequests) {
-    if (assignedUnitIds.has(req.unitId)) continue;
+  const heldByStaying = () => new Set(holders.map((h) => h.spotId));
+  const notPlaced: RotationRequest[] = [];
+  for (const req of incoming) {
     const prev = prevByUnit.get(req.unitId);
-    const preferType: SpotType | undefined =
-      req.vehicleType === "ELECTRIC" ? "EV" : req.vehicleType === "MOTORCYCLE" ? "MOTORCYCLE" : undefined;
-    const spot = pickSpot(freeCovered, null, preferType);
+    const staying = heldByStaying();
+    const suits = (s: RotationSpot) => spotSuits(s.spotType, req.vehicleType, req.priority);
+    const empty = [...free.COVERED.values()].filter((s) => !staying.has(s.id) && suits(s));
+    let spot: RotationSpot | undefined = empty.find((s) => s.spotType !== "STANDARD") ?? empty[0];
+    if (!spot) {
+      const out = holders.find((h) => suits(free.COVERED.get(h.spotId)!));
+      if (out) {
+        holders = holders.filter((h) => h !== out);
+        leaving.add(out.unitId);
+        toMoveOut.push({
+          prev: out,
+          reason: `Yıllık rotasyon (${startUnitNo} nolu daireden başlayan sıra)`,
+        });
+        spot = free.COVERED.get(out.spotId);
+      }
+    }
+    if (!spot) {
+      notPlaced.push(req);
+      continue;
+    }
+    free.COVERED.delete(spot.id);
+    assign({
+      spot,
+      unitId: req.unitId,
+      request: req,
+      prev,
+      action: prev?.area === "OPEN" ? "MOVED_IN" : "NEW",
+      note: prev?.area === "OPEN" ? "Açık → Kapalı rotasyon" : "Yeni kapalı tahsis",
+    });
+  }
+
+  // 4) Rotasyona girmeyenler kapalıda aynı yerinde kalır
+  for (const prev of holders) {
+    const spot = free.COVERED.get(prev.spotId);
+    if (!spot) continue;
+    free.COVERED.delete(spot.id);
+    assign({
+      spot,
+      unitId: prev.unitId,
+      request: reqByUnit.get(prev.unitId) ?? null,
+      prev,
+      action: "KEPT",
+      note: "Kapalıda devam",
+    });
+  }
+
+  // 5) Kapalıda yer bulamayanlara açık yer, talepleri yedekte
+  for (const req of notPlaced) {
+    const prev = prevByUnit.get(req.unitId);
+    const spot = take("OPEN", req, { own: prev?.area === "OPEN" ? prev.spotId : null, allowHeld: false });
     if (spot) {
       assign({
         spot,
         unitId: req.unitId,
         request: req,
         prev,
-        action: prev?.area === "OPEN" ? "MOVED_IN" : "NEW",
-        note: prev?.area === "OPEN" ? "Açık → Kapalı rotasyon" : "Yeni kapalı tahsis",
+        action: prev?.area === "OPEN" ? "KEPT" : "NEW",
+        note: "Kapalı dolu olduğu için açık tahsis edildi (yedekte)",
       });
-    } else {
-      // Fallback to OPEN if covered is full
-      const openSpot = pickSpot(freeOpen, prev?.area === "OPEN" ? prev.spotId : null, preferType);
-      if (openSpot) {
-        assign({
-          spot: openSpot,
-          unitId: req.unitId,
-          request: req,
-          prev,
-          action: prev?.area === "OPEN" ? "KEPT" : "NEW",
-          note: "Kapalı dolu olduğu için açık tahsis edildi (yedekte)",
-        });
-        waitlist.push({
-          requestId: req.id,
-          unitId: req.unitId,
-          unitNo: unitNoOf(req.unitId),
-          requestedArea: "COVERED",
-          plate: req.plate,
-          reason: "Kapalı otopark kapasitesi dolu",
-        });
-      } else {
-        waitlist.push({
-          requestId: req.id,
-          unitId: req.unitId,
-          unitNo: unitNoOf(req.unitId),
-          requestedArea: "COVERED",
-          plate: req.plate,
-          reason: "Kapalı ve açık otopark dolu",
-        });
-      }
     }
+    putOnWaitlist(
+      req.unitId,
+      req,
+      "COVERED",
+      spot ? "Kapalıda uygun yer kalmadı, açık yer verildi" : "Kapalıda ve açıkta uygun yer kalmadı",
+    );
   }
 
-  // 5) Assign rotated-out covered holders to OPEN spots
+  // 6) Kapalıdan çıkanlar açığa
   for (const { prev, reason } of toMoveOut) {
-    if (assignedUnitIds.has(prev.unitId)) continue;
     const req = reqByUnit.get(prev.unitId) ?? null;
-    const spot = pickSpot(freeOpen);
+    const spot = take("OPEN", profile(prev.unitId), { allowHeld: false });
     if (spot) {
       assign({ spot, unitId: prev.unitId, request: req, prev, action: "MOVED_OUT", note: reason });
-    } else {
-      // If open is completely full, put back in any leftover covered spot before waitlisting
-      const fallback = pickSpot(freeCovered, prev.spotId);
-      if (fallback) {
-        assign({
-          spot: fallback,
-          unitId: prev.unitId,
-          request: req,
-          prev,
-          action: "KEPT",
-          note: "Açık dolu olduğu için kapalıda kaldı",
-        });
-      } else {
-        waitlist.push({
-          requestId: req?.id ?? 0,
-          unitId: prev.unitId,
-          unitNo: unitNoOf(prev.unitId),
-          requestedArea: "OPEN",
-          plate: req?.plate ?? prev.plate ?? "",
-          reason: "Açık otopark kapasitesi dolu",
-        });
+      if (req?.requestedArea === "COVERED") {
+        putOnWaitlist(prev.unitId, req, "COVERED", "Rotasyonla açığa alındı, kapalı talebi yedekte");
       }
+      continue;
+    }
+    const fallback = take("COVERED", profile(prev.unitId), { own: prev.spotId, allowHeld: false });
+    if (fallback) {
+      assign({
+        spot: fallback,
+        unitId: prev.unitId,
+        request: req,
+        prev,
+        action: "KEPT",
+        note: "Açık dolu olduğu için kapalıda kaldı",
+      });
+    } else {
+      putOnWaitlist(prev.unitId, req, "OPEN", "Açık otoparkta uygun yer kalmadı");
     }
   }
 
-  // 6) Remaining pending OPEN requests
-  for (const req of sortedRequests) {
-    if (assignedUnitIds.has(req.unitId) || req.requestedArea !== "OPEN") continue;
+  // 7) Açık talepleri ve talep vermeden açıkta kalanlar
+  const openRequests = mainRequests.filter((r) => r.requestedArea === "OPEN" && !leaving.has(r.unitId));
+  for (const req of openRequests) {
+    if (assignedUnitIds.has(req.unitId)) continue;
     const prev = prevByUnit.get(req.unitId);
-    const spot = pickSpot(freeOpen, prev?.area === "OPEN" ? prev.spotId : null);
+    const spot = take("OPEN", req, { own: prev?.area === "OPEN" ? prev.spotId : null, allowHeld: false });
     if (spot) {
       assign({
         spot,
@@ -369,27 +440,26 @@ export function computeParkingRotation(params: {
         note: prev?.area === "OPEN" ? "Açıkta devam" : "Yeni açık tahsis",
       });
     } else {
-      waitlist.push({
-        requestId: req.id,
-        unitId: req.unitId,
-        unitNo: unitNoOf(req.unitId),
-        requestedArea: "OPEN",
-        plate: req.plate,
-        reason: "Açık otopark kapasitesi dolu",
-      });
+      putOnWaitlist(req.unitId, req, "OPEN", "Açık otoparkta uygun yer kalmadı");
+    }
+  }
+  for (const prev of [...prevByUnit.values()].filter((p) => p.area === "OPEN").sort(byRotation)) {
+    if (assignedUnitIds.has(prev.unitId) || reqByUnit.has(prev.unitId)) continue;
+    const spot = take("OPEN", profile(prev.unitId), { own: prev.spotId, allowHeld: true });
+    if (spot) {
+      assign({ spot, unitId: prev.unitId, request: null, prev, action: "KEPT", note: "Açıkta devam" });
+    } else {
+      putOnWaitlist(prev.unitId, null, "OPEN", "Önceki yeri kullanılamıyor, açıkta yer kalmadı");
     }
   }
 
-  // 7) Keep previous OPEN holders who didn't submit a new request and still have room
-  const prevOpenUnits = [...prevByUnit.values()]
-    .filter((p) => p.area === "OPEN" && !assignedUnitIds.has(p.unitId))
-    .sort((a, b) => compareByRotation(unitNoOf(a.unitId), unitNoOf(b.unitId), startUnitNo));
-
-  for (const prev of prevOpenUnits) {
-    const spot = pickSpot(freeOpen, prev.spotId);
-    if (spot) {
-      assign({ spot, unitId: prev.unitId, request: null, prev, action: "KEPT", note: "Açıkta devam" });
-    }
+  // 8) Aynı dairenin diğer araçları kaybolmasın: yedekte görünür, yer elle verilebilir
+  const usedRequestIds = new Set(
+    [...assignments, ...waitlist].flatMap((x) => (x.requestId ? [x.requestId] : [])),
+  );
+  for (const req of sortedRequests) {
+    if (usedRequestIds.has(req.id)) continue;
+    putOnWaitlist(req.unitId, req, req.requestedArea, "Dairenin ek aracı; dağıtım daire başına bir yer verir");
   }
 
   assignments.sort((a, b) => {

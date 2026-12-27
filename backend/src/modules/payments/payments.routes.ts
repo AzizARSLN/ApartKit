@@ -327,7 +327,7 @@ export async function paymentRoutes(app: FastifyInstance): Promise<void> {
 
         if (!payment) throw new AppError("NOT_FOUND", "Tahsilat bulunamadı.", 404);
         if (payment.status !== "POSTED") {
-          throw new AppError("PAYMENT_NOT_POSTED", "Yalnızca POSTED tahsilat terslenebilir.", 400);
+          throw new AppError("PAYMENT_NOT_POSTED", "Bu tahsilat zaten iptal edilmiş.", 400);
         }
 
         const allocs = await tx
@@ -366,6 +366,33 @@ export async function paymentRoutes(app: FastifyInstance): Promise<void> {
           .update(receipts)
           .set({ status: "VOID" })
           .where(eq(receipts.paymentId, payment.id));
+
+        // Nakit tahsilat kasaya girmişti; iptalde ters hareketle kasadan düşülür.
+        const cashEntries = await tx
+          .select()
+          .from(cashTransactions)
+          .where(
+            and(
+              eq(cashTransactions.tenantId, tenantId),
+              eq(cashTransactions.referenceType, "payment"),
+              eq(cashTransactions.referenceId, payment.id),
+            ),
+          );
+        if (cashEntries.length > 0) {
+          await tx.insert(cashTransactions).values(
+            cashEntries.map((entry) => ({
+              tenantId,
+              cashAccountId: entry.cashAccountId,
+              transactionDate: new Date(),
+              type: "OUT",
+              amount: entry.amount,
+              referenceType: "payment_reversal",
+              referenceId: payment.id,
+              description: `Tahsilat iptali #${payment.id}`,
+              createdBy: request.authUser.id,
+            })),
+          );
+        }
 
         await tx
           .update(bankTransactions)

@@ -46,6 +46,8 @@ export async function buildApp() {
   await app.register(cors, {
     origin: env.CORS_ORIGIN === "*" ? true : env.CORS_ORIGIN.split(",").map((s) => s.trim()),
     credentials: true,
+    // v11 varsayılanı yalnızca GET, HEAD ve POST; düzenleme ve silme de tarayıcıdan geliyor.
+    methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
   });
   await app.register(jwt, { secret: env.JWT_ACCESS_SECRET });
   await app.register(multipart, {

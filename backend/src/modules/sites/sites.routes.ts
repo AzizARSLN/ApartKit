@@ -223,6 +223,7 @@ export async function siteRoutes(app: FastifyInstance): Promise<void> {
       const result = await pool.query<{
         id: string;
         unit_no: string;
+        block_name: string | null;
         floor_no: string | null;
         gross_m2: string | null;
         net_m2: string | null;
@@ -241,6 +242,7 @@ export async function siteRoutes(app: FastifyInstance): Promise<void> {
         SELECT
           u.id,
           u.unit_no,
+          (SELECT b.name FROM block b WHERE b.id = u.block_id) AS block_name,
           u.floor_no,
           u.gross_m2,
           u.net_m2,
@@ -328,6 +330,7 @@ export async function siteRoutes(app: FastifyInstance): Promise<void> {
       const items = result.rows.map((row) => ({
         id: Number(row.id),
         unitNo: row.unit_no,
+        blockName: row.block_name,
         floorNo: row.floor_no,
         grossM2: row.gross_m2,
         netM2: row.net_m2,

@@ -22,6 +22,15 @@ import { AppError } from "../../shared/errors/app-error.js";
 import { Money, MoneyStringSchema, money, moneyToString } from "../../shared/utils/money.js";
 import { nextChargeStatus, planOldestFirst } from "../payments/allocation.js";
 import { getAidatExemptUnitIds, isUnitAidatExempt } from "./aidat-exemption.js";
+import {
+  assertCancellable,
+  CARRIED_AMOUNT,
+  carrySourceOf,
+  loadPeriodCharges,
+  lockSiteBilling,
+  POSTED_PAID_JOIN,
+  restoreCarriedDebt,
+} from "./carry-forward.js";
 import { previewDistribution } from "./distribution.js";
 import { calculateLateFee, isPastDue } from "./late-fee.js";
 import { parseYakitExcel, type YakitExcelRow } from "./yakit-excel.js";
@@ -67,6 +76,8 @@ function fieldValue(
   if (item?.value == null) return undefined;
   return String(item.value);
 }
+
+const CARRY_TYPES: ReadonlySet<string> = new Set(["AIDAT", "YAKIT", "DIGER", "DEVIR"]);
 
 type YakitImportAction = "CREATE" | "UPDATE" | "SKIP";
 
@@ -136,6 +147,12 @@ const PeriodQuerySchema = z.object({
 });
 
 type ChargeTypeRow = typeof chargeTypes.$inferSelect;
+
+function assertCarrySource(body: { period: string; carryForwardFromPeriod?: string }): void {
+  if (body.carryForwardFromPeriod && body.carryForwardFromPeriod >= body.period) {
+    throw new AppError("INVALID_CARRY_FORWARD", "Devir yalnızca daha eski bir dönemden yapılabilir.", 400);
+  }
+}
 
 async function buildYakitImportPlan(input: {
   tenantId: number;
@@ -505,6 +522,8 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
         throw new AppError("INVALID_DATES", "Son ödeme tarihi yayın tarihinden önce olamaz.", 400);
       }
 
+      assertCarrySource(body);
+
       const unitRows = await db
         .select()
         .from(units)
@@ -635,32 +654,7 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
       if (body.dueDate.getTime() < body.publishDate.getTime()) {
         throw new AppError("INVALID_DATES", "Son ödeme tarihi yayın tarihinden önce olamaz.", 400);
       }
-      if (body.carryForwardFromPeriod === body.period) {
-        throw new AppError(
-          "INVALID_CARRY_FORWARD",
-          "Devir kaynağı, oluşturulan dönemle aynı olamaz.",
-          400,
-        );
-      }
-
-      const existingPeriod = await pool.query<{ value: string }>(
-        `
-        SELECT COUNT(*)::text AS value
-        FROM charge
-        WHERE tenant_id = $1
-          AND site_id = $2
-          AND period = $3
-          AND status NOT IN ('CANCELLED', 'CARRIED_FORWARD')
-        `,
-        [tenantId, body.siteId, body.period],
-      );
-      if (Number(existingPeriod.rows[0]?.value ?? 0) > 0) {
-        throw new AppError(
-          "PERIOD_EXISTS",
-          "Bu dönem zaten mevcut. Yeniden oluşturmak için önce dönemi silin.",
-          409,
-        );
-      }
+      assertCarrySource(body);
 
       const aidatType = await ensureChargeType(tenantId, "AIDAT", "Aidat", "DUES");
       const yakitType = await ensureChargeType(tenantId, "YAKIT", "Yakıt", "FUEL");
@@ -692,36 +686,45 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
         },
       ].filter((c) => !money(c.amount).isZero());
 
-      const carryRows =
-        body.carryForwardFromPeriod != null
-          ? await pool.query<{ unit_id: string; open_amount: string }>(
-              `
-              SELECT c.unit_id::text, COALESCE(SUM(c.open_amount), 0)::text AS open_amount
-              FROM charge c
-              JOIN charge_type ct ON ct.id = c.charge_type_id
-              WHERE c.tenant_id = $1
-                AND c.site_id = $2
-                AND c.period = $3
-                AND c.status <> 'CANCELLED'
-                AND c.status <> 'CARRIED_FORWARD'
-                AND ct.code IN ('AIDAT', 'YAKIT', 'DIGER', 'DEVIR')
-                AND c.unit_id = ANY($4::bigint[])
-              GROUP BY c.unit_id
-              HAVING COALESCE(SUM(c.open_amount), 0) > 0
-              `,
-              [tenantId, body.siteId, body.carryForwardFromPeriod, body.unitIds],
-            )
-          : { rows: [] as Array<{ unit_id: string; open_amount: string }> };
-
-      if (components.length === 0 && carryRows.rows.length === 0) {
-        throw new AppError(
-          "NO_AMOUNTS",
-          "En az bir tutar (aidat/yakıt/diğer/devir) girilmelidir.",
-          400,
-        );
-      }
-
       const result = await db.transaction(async (tx) => {
+        await lockSiteBilling(tx, body.siteId);
+
+        const existing = await loadPeriodCharges(tx, {
+          tenantId,
+          siteId: body.siteId,
+          period: body.period,
+        });
+        if (existing.length > 0) {
+          throw new AppError(
+            "PERIOD_EXISTS",
+            "Bu dönem zaten mevcut. Yeniden oluşturmak için önce dönemi iptal edin.",
+            409,
+          );
+        }
+
+        const carryByUnit = new Map<number, Money>();
+        if (body.carryForwardFromPeriod) {
+          const wanted = new Set(body.unitIds);
+          const source = await loadPeriodCharges(tx, {
+            tenantId,
+            siteId: body.siteId,
+            period: body.carryForwardFromPeriod,
+          });
+          for (const row of source) {
+            if (!wanted.has(row.unitId) || !CARRY_TYPES.has(row.typeCode)) continue;
+            const open = money(row.openAmount);
+            if (open.isZero()) continue;
+            carryByUnit.set(row.unitId, (carryByUnit.get(row.unitId) ?? Money.zero()).plus(open));
+          }
+        }
+        if (components.length === 0 && carryByUnit.size === 0) {
+          throw new AppError(
+            "NO_AMOUNTS",
+            "En az bir tutar (aidat/yakıt/diğer/devir) girilmelidir.",
+            400,
+          );
+        }
+
         const unitRows = await tx
           .select()
           .from(units)
@@ -822,11 +825,8 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
           });
         }
 
-        if (carryRows.rows.length > 0 && body.carryForwardFromPeriod) {
-          const carryLines = carryRows.rows.map((r) => ({
-            unitId: Number(r.unit_id),
-            amount: money(Number(r.open_amount).toFixed(2)),
-          }));
+        if (carryByUnit.size > 0 && body.carryForwardFromPeriod) {
+          const carryLines = [...carryByUnit].map(([unitId, amount]) => ({ unitId, amount }));
           const carryTotal = carryLines.reduce((acc, l) => acc.plus(l.amount), Money.zero());
           grand = grand.plus(carryTotal);
           const carryDesc = `${body.period} ${body.carryForwardDescription}`;
@@ -955,7 +955,8 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
         unit_count: string;
         principal_total: string;
         principal_open: string;
-        collectible_paid: string;
+        carried_total: string;
+        posted_paid: string;
       }>(
         `
         SELECT
@@ -965,17 +966,14 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
           COUNT(DISTINCT c.unit_id)::text AS unit_count,
           COALESCE(SUM(c.amount), 0)::text AS principal_total,
           COALESCE(SUM(c.open_amount), 0)::text AS principal_open,
-          COALESCE(
-            SUM(c.amount - c.open_amount) FILTER (
-              WHERE c.status NOT IN ('CARRIED_FORWARD')
-            ),
-            0
-          )::text AS collectible_paid
+          COALESCE(SUM(${CARRIED_AMOUNT}), 0)::text AS carried_total,
+          COALESCE(SUM(al.paid), 0)::text AS posted_paid
         FROM charge c
         JOIN charge_type ct ON ct.id = c.charge_type_id
+        ${POSTED_PAID_JOIN}
         WHERE c.tenant_id = $1
           AND c.site_id = $2
-          AND c.status NOT IN ('CANCELLED', 'CARRIED_FORWARD')
+          AND c.status <> 'CANCELLED'
           AND ct.code IN ('AIDAT', 'YAKIT', 'DIGER', 'DEVIR')
         GROUP BY c.period
         ORDER BY c.period DESC
@@ -983,38 +981,52 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
         [tenantId, siteId],
       );
 
-      const movementByPeriod = await pool.query<{ period: string; cnt: string }>(
-        `
-        SELECT c.period, COUNT(*)::text AS cnt
-        FROM payment_allocation pa
-        JOIN charge c ON c.id = pa.charge_id
-        WHERE c.tenant_id = $1
-          AND c.site_id = $2
-        GROUP BY c.period
-        `,
-        [tenantId, siteId],
-      );
-      const movementSet = new Set(
-        movementByPeriod.rows.filter((r) => Number(r.cnt) > 0).map((r) => r.period),
-      );
-
       const items = result.rows.map((row) => {
         const total = money(Number(row.principal_total).toFixed(2));
         const open = money(Number(row.principal_open).toFixed(2));
-        const collectiblePaid = money(Number(row.collectible_paid).toFixed(2));
+        const carried = money(Number(row.carried_total).toFixed(2));
+        const postedPaid = money(Number(row.posted_paid).toFixed(2));
         return {
           period: row.period,
           dueDate: row.due_date,
           chargeCount: Number(row.charge_count),
           unitCount: Number(row.unit_count),
           principalTotal: moneyToString(total),
-          paidAmount: moneyToString(total.minus(open)),
+          paidAmount: moneyToString(total.minus(open).minus(carried)),
+          carriedAmount: moneyToString(carried),
           principalOpen: moneyToString(open),
-          canDelete: collectiblePaid.isZero() && !movementSet.has(row.period),
+          canDelete: postedPaid.isZero() && carried.isZero(),
         };
       });
 
-      return { items };
+      // Yeni dönem formu, siteye en son uygulanan tutar ve oranla açılsın.
+      const defaults = await pool.query<{ aidat: string | null; rate: string | null }>(
+        `
+        SELECT
+          (
+            SELECT MAX(c.amount)::numeric(18,2)::text
+            FROM charge c
+            JOIN charge_type ct ON ct.id = c.charge_type_id
+            WHERE c.tenant_id = $1 AND c.site_id = $2 AND ct.code = 'AIDAT'
+              AND c.status <> 'CANCELLED' AND c.period = $3
+          ) AS aidat,
+          (
+            SELECT late_fee_monthly_rate::numeric(8,2)::text
+            FROM site_finance_config
+            WHERE tenant_id = $1 AND site_id = $2 AND late_fee_enabled = 'true'
+            LIMIT 1
+          ) AS rate
+        `,
+        [tenantId, siteId, items[0]?.period ?? ""],
+      );
+
+      return {
+        items,
+        defaults: {
+          aidatPerUnit: defaults.rows[0]?.aidat ?? null,
+          lateFeeRatePercent: defaults.rows[0]?.rate ?? null,
+        },
+      };
     },
   );
 
@@ -1061,7 +1073,7 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
         devir_open: string;
         principal_total: string;
         principal_open: string;
-        movement_count: string;
+        carried_amount: string;
       }>(
         `
         SELECT
@@ -1071,10 +1083,10 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
             SELECT links.person_id::text
             FROM (
               SELECT person_id, start_date FROM unit_occupancy
-              WHERE unit_id = u.id AND tenant_id = $1
+              WHERE unit_id = u.id AND tenant_id = $1 AND (end_date IS NULL OR end_date > now())
               UNION ALL
               SELECT person_id, start_date FROM unit_ownership
-              WHERE unit_id = u.id AND tenant_id = $1
+              WHERE unit_id = u.id AND tenant_id = $1 AND (end_date IS NULL OR end_date > now())
             ) links
             ORDER BY links.start_date DESC
             LIMIT 1
@@ -1083,10 +1095,10 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
             SELECT p.first_name || ' ' || p.last_name
             FROM (
               SELECT person_id, start_date FROM unit_occupancy
-              WHERE unit_id = u.id AND tenant_id = $1
+              WHERE unit_id = u.id AND tenant_id = $1 AND (end_date IS NULL OR end_date > now())
               UNION ALL
               SELECT person_id, start_date FROM unit_ownership
-              WHERE unit_id = u.id AND tenant_id = $1
+              WHERE unit_id = u.id AND tenant_id = $1 AND (end_date IS NULL OR end_date > now())
             ) links
             JOIN person p ON p.id = links.person_id
             ORDER BY links.start_date DESC
@@ -1096,10 +1108,10 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
             SELECT p.management_role
             FROM (
               SELECT person_id, start_date FROM unit_occupancy
-              WHERE unit_id = u.id AND tenant_id = $1
+              WHERE unit_id = u.id AND tenant_id = $1 AND (end_date IS NULL OR end_date > now())
               UNION ALL
               SELECT person_id, start_date FROM unit_ownership
-              WHERE unit_id = u.id AND tenant_id = $1
+              WHERE unit_id = u.id AND tenant_id = $1 AND (end_date IS NULL OR end_date > now())
             ) links
             JOIN person p ON p.id = links.person_id
             ORDER BY links.start_date DESC
@@ -1168,16 +1180,7 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
           ), 0)::text AS devir_open,
           COALESCE(SUM(c.amount) FILTER (WHERE ct.code IN ('AIDAT','YAKIT','DIGER','DEVIR')), 0)::text AS principal_total,
           COALESCE(SUM(c.open_amount) FILTER (WHERE ct.code IN ('AIDAT','YAKIT','DIGER','DEVIR')), 0)::text AS principal_open,
-          COALESCE((
-            SELECT COUNT(*)::text
-            FROM payment_allocation pa
-            JOIN charge c2 ON c2.id = pa.charge_id
-            WHERE c2.tenant_id = $1
-              AND c2.site_id = $2
-              AND c2.period = $3
-              AND c2.unit_id = u.id
-              AND c2.status <> 'CANCELLED'
-          ), '0') AS movement_count
+          COALESCE(SUM(${CARRIED_AMOUNT}) FILTER (WHERE ct.code IN ('AIDAT','YAKIT','DIGER','DEVIR')), 0)::text AS carried_amount
         FROM unit u
         LEFT JOIN charge c
           ON c.unit_id = u.id
@@ -1187,11 +1190,12 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
          AND c.status <> 'CANCELLED'
         LEFT JOIN charge_type ct ON ct.id = c.charge_type_id
         LEFT JOIN charge_batch cb ON cb.id = c.charge_batch_id
+        ${POSTED_PAID_JOIN}
         WHERE u.tenant_id = $1
           AND u.site_id = $2
         GROUP BY u.id, u.unit_no
         HAVING COALESCE(SUM(c.amount), 0) <> 0
-        ORDER BY CASE WHEN u.unit_no ~ '^[0-9]+$' THEN u.unit_no::int ELSE 999 END
+        ORDER BY CASE WHEN u.unit_no ~ '^[0-9]{1,9}$' THEN u.unit_no::int ELSE 999999999 END, u.unit_no
         `,
         [tenantId, query.siteId, query.period],
       );
@@ -1201,19 +1205,19 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
         const overdue = dueDate ? isPastDue(dueDate, asOf) : false;
         const principalTotal = money(Number(row.principal_total).toFixed(2));
         const principalOpen = money(Number(row.principal_open).toFixed(2));
-        const paidAmountMoney = principalTotal.minus(principalOpen);
+        const carried = money(Number(row.carried_amount).toFixed(2));
+        const paidAmountMoney = principalTotal.minus(principalOpen).minus(carried);
         const paidAmount = moneyToString(paidAmountMoney);
-        const movementCount = Number(row.movement_count ?? 0);
-        const canRemove = paidAmountMoney.isZero() && movementCount === 0;
+        const canRemove = paidAmountMoney.isZero() && carried.isZero();
         const faiz =
           overdue && config?.lateFeeEnabled === "true" && !principalOpen.isZero()
             ? calculateLateFee(moneyToString(principalOpen), String(lateFeeRate))
             : "0.00";
         const remaining = moneyToString(principalOpen.plus(money(faiz)));
 
-        let paymentStatus: "PAID" | "PARTIAL" | "OPEN" = "OPEN";
-        if (principalOpen.isZero()) paymentStatus = "PAID";
-        else if (principalOpen.lt(principalTotal)) paymentStatus = "PARTIAL";
+        let paymentStatus: "PAID" | "PARTIAL" | "OPEN" | "CARRIED" = "OPEN";
+        if (principalOpen.isZero()) paymentStatus = carried.isZero() ? "PAID" : "CARRIED";
+        else if (!paidAmountMoney.isZero()) paymentStatus = "PARTIAL";
 
         return {
           unitId: Number(row.unit_id),
@@ -1236,6 +1240,7 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
           devirOpen: Number(row.devir_open).toFixed(2),
           principalTotal: moneyToString(principalTotal),
           paidAmount,
+          carriedAmount: moneyToString(carried),
           principalOpen: moneyToString(principalOpen),
           lateFeeRatePercent: String(lateFeeRate),
           faiz,
@@ -1257,6 +1262,7 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
           devir: acc.devir.plus(money(r.devirAmount)),
           principalTotal: acc.principalTotal.plus(money(r.principalTotal)),
           paidAmount: acc.paidAmount.plus(money(r.paidAmount)),
+          carried: acc.carried.plus(money(r.carriedAmount)),
           principalOpen: acc.principalOpen.plus(money(r.principalOpen)),
           faiz: acc.faiz.plus(money(r.faiz)),
           remaining: acc.remaining.plus(money(r.remaining)),
@@ -1268,6 +1274,7 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
           devir: Money.zero(),
           principalTotal: Money.zero(),
           paidAmount: Money.zero(),
+          carried: Money.zero(),
           principalOpen: Money.zero(),
           faiz: Money.zero(),
           remaining: Money.zero(),
@@ -1288,6 +1295,7 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
           devir: moneyToString(totals.devir),
           principalTotal: moneyToString(totals.principalTotal),
           paidAmount: moneyToString(totals.paidAmount),
+          carried: moneyToString(totals.carried),
           principalOpen: moneyToString(totals.principalOpen),
           faiz: moneyToString(totals.faiz),
           remaining: moneyToString(totals.remaining),
@@ -1307,45 +1315,11 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
         .parse(request.params);
       const query = z.object({ siteId: z.coerce.number().int().positive() }).parse(request.query);
 
-      const movement = await pool.query<{ value: string }>(
-        `
-        SELECT COUNT(*)::text AS value
-        FROM payment_allocation pa
-        JOIN charge c ON c.id = pa.charge_id
-        WHERE c.tenant_id = $1
-          AND c.site_id = $2
-          AND c.period = $3
-        `,
-        [tenantId, query.siteId, period],
-      );
-      if (Number(movement.rows[0]?.value ?? 0) > 0) {
-        throw new AppError(
-          "HAS_MOVEMENT",
-          "Bu dönemde ödeme hareketi var. Dönem silinemez.",
-          409,
-        );
-      }
-
-      const paidCheck = await pool.query<{ paid: string }>(
-        `
-        SELECT COALESCE(SUM(amount - open_amount), 0)::text AS paid
-        FROM charge
-        WHERE tenant_id = $1
-          AND site_id = $2
-          AND period = $3
-          AND status NOT IN ('CANCELLED', 'CARRIED_FORWARD')
-        `,
-        [tenantId, query.siteId, period],
-      );
-      if (Number(paidCheck.rows[0]?.paid ?? 0) > 0) {
-        throw new AppError(
-          "HAS_PAYMENT",
-          "Bu dönemde tahsilat/ödeme kaydı var. Dönem silinemez.",
-          409,
-        );
-      }
-
       const result = await db.transaction(async (tx) => {
+        await lockSiteBilling(tx, query.siteId);
+        const state = await loadPeriodCharges(tx, { tenantId, siteId: query.siteId, period });
+        assertCancellable(state, "Dönem");
+
         const periodCharges = await tx
           .select()
           .from(charges)
@@ -1396,6 +1370,13 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
             .where(inArray(chargeBatches.id, batchIds));
         }
 
+        const unrestoredAmount = await restoreCarriedDebt(tx, {
+          tenantId,
+          siteId: query.siteId,
+          userId: request.authUser.id,
+          cancelled: state,
+        });
+
         await writeAudit(tx, {
           tenantId,
           siteId: query.siteId,
@@ -1424,12 +1405,14 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
             period,
             cancelledChargeCount: activeCharges.length,
             cancelledBatchCount: activeBatches.length,
+            unrestoredAmount,
           },
         });
 
         return {
           cancelledChargeCount: activeCharges.length,
           cancelledBatchCount: activeBatches.length,
+          unrestoredAmount,
         };
       });
 
@@ -1463,48 +1446,16 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
         .limit(1);
       if (!unit) throw new AppError("NOT_FOUND", "Daire bulunamadı.", 404);
 
-      const movement = await pool.query<{ value: string }>(
-        `
-        SELECT COUNT(*)::text AS value
-        FROM payment_allocation pa
-        JOIN charge c ON c.id = pa.charge_id
-        WHERE c.tenant_id = $1
-          AND c.site_id = $2
-          AND c.period = $3
-          AND c.unit_id = $4
-          AND c.status <> 'CANCELLED'
-        `,
-        [tenantId, query.siteId, params.period, params.unitId],
-      );
-      if (Number(movement.rows[0]?.value ?? 0) > 0) {
-        throw new AppError(
-          "HAS_MOVEMENT",
-          "Bu daire/sakin için dönemde ödeme hareketi var. Dönemden çıkarılamaz.",
-          409,
-        );
-      }
-
-      const openCheck = await pool.query<{ paid: string }>(
-        `
-        SELECT COALESCE(SUM(amount - open_amount), 0)::text AS paid
-        FROM charge
-        WHERE tenant_id = $1
-          AND site_id = $2
-          AND period = $3
-          AND unit_id = $4
-          AND status <> 'CANCELLED'
-        `,
-        [tenantId, query.siteId, params.period, params.unitId],
-      );
-      if (Number(openCheck.rows[0]?.paid ?? 0) > 0) {
-        throw new AppError(
-          "HAS_PAYMENT",
-          "Bu daire için dönemde kısmi/tam ödeme var. Dönemden çıkarılamaz.",
-          409,
-        );
-      }
-
       const cancelled = await db.transaction(async (tx) => {
+        await lockSiteBilling(tx, query.siteId);
+        const state = await loadPeriodCharges(tx, {
+          tenantId,
+          siteId: query.siteId,
+          period: params.period,
+          unitId: params.unitId,
+        });
+        assertCancellable(state, "Daire");
+
         const active = await tx
           .select()
           .from(charges)
@@ -1534,6 +1485,13 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
             .where(eq(charges.id, charge.id));
         }
 
+        const unrestoredAmount = await restoreCarriedDebt(tx, {
+          tenantId,
+          siteId: query.siteId,
+          userId: request.authUser.id,
+          cancelled: state,
+        });
+
         await writeAudit(tx, {
           tenantId,
           siteId: query.siteId,
@@ -1545,6 +1503,7 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
             period: params.period,
             unitId: params.unitId,
             cancelledChargeIds: toCancel.map((c) => c.id),
+            unrestoredAmount,
           },
         });
 
@@ -1892,18 +1851,6 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
         .limit(1);
       if (!unit) throw new AppError("NOT_FOUND", "Daire bulunamadı.", 404);
 
-      const existing = await pool.query<{ value: string }>(
-        `
-        SELECT COUNT(*)::text AS value
-        FROM charge
-        WHERE tenant_id = $1 AND site_id = $2 AND period = $3 AND unit_id = $4 AND status <> 'CANCELLED'
-        `,
-        [tenantId, body.siteId, period, body.unitId],
-      );
-      if (Number(existing.rows[0]?.value ?? 0) > 0) {
-        throw new AppError("ALREADY_IN_PERIOD", "Bu daire zaten dönemde tahakkuklu.", 409);
-      }
-
       const template = await pool.query<{
         code: string;
         amount: string;
@@ -1922,14 +1869,20 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
           c.charge_batch_id::text
         FROM charge c
         JOIN charge_type ct ON ct.id = c.charge_type_id
+        JOIN charge_batch cb ON cb.id = c.charge_batch_id AND cb.status <> 'CANCELLED'
         WHERE c.tenant_id = $1
           AND c.site_id = $2
           AND c.period = $3
-          AND c.status <> 'CANCELLED'
-          AND ct.code IN ('AIDAT', 'YAKIT', 'DIGER', 'DEVIR')
-        ORDER BY ct.code, c.id
+          AND ct.code IN ('AIDAT', 'YAKIT', 'DIGER')
+          AND (
+            -- Dairenin dönemden çıkarılmadan önceki kendi tutarı
+            c.unit_id = $4
+            -- ya da herkese aynı uygulanan tutar; yakıt ve devir daireye özeldir, kopyalanmaz
+            OR (c.status <> 'CANCELLED' AND cb.distribution_method = 'FIXED_PER_UNIT')
+          )
+        ORDER BY ct.code, (c.unit_id = $4) DESC, c.id DESC
         `,
-        [tenantId, body.siteId, period],
+        [tenantId, body.siteId, period, body.unitId],
       );
 
       if (template.rows.length === 0 && !body.aidatPerUnit && !body.yakitPerUnit && !body.digerPerUnit) {
@@ -1949,7 +1902,7 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
         amountByCode.set("AIDAT", "0.00");
       }
 
-      const dueDate = template.rows[0]?.due_date ?? new Date();
+      const dueDate = new Date(template.rows[0]?.due_date ?? new Date());
       const aidatType = await ensureChargeType(tenantId, "AIDAT", "Aidat", "DUES");
       const yakitType = await ensureChargeType(tenantId, "YAKIT", "Yakıt", "FUEL");
       const digerType = await ensureChargeType(tenantId, "DIGER", "Site İşi / Diğer", "EXTRA");
@@ -1963,10 +1916,20 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
         ["AIDAT", aidatType],
         ["YAKIT", yakitType],
         ["DIGER", digerType],
-        ["DEVIR", devirType],
       ]);
 
       const created = await db.transaction(async (tx) => {
+        await lockSiteBilling(tx, body.siteId);
+        const current = await loadPeriodCharges(tx, {
+          tenantId,
+          siteId: body.siteId,
+          period,
+          unitId: body.unitId,
+        });
+        if (current.length > 0) {
+          throw new AppError("ALREADY_IN_PERIOD", "Bu daire zaten dönemde tahakkuklu.", 409);
+        }
+
         const insertedIds: number[] = [];
         for (const [code, amount] of amountByCode.entries()) {
           if (money(amount).isZero()) continue;
@@ -1984,7 +1947,7 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
               period,
               amount,
               openAmount: amount,
-              dueDate: tmpl?.due_date ?? dueDate,
+              dueDate: tmpl?.due_date ? new Date(tmpl.due_date) : dueDate,
               status: "OPEN",
               description:
                 code === "DIGER" && body.digerDescription
@@ -1994,6 +1957,63 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
             })
             .returning();
           insertedIds.push(row.id);
+        }
+
+        // Dönem devirle açıldıysa daireye kendi kalan borcunu devret.
+        const [carryBatch] = (
+          await tx
+            .select()
+            .from(chargeBatches)
+            .where(
+              and(
+                eq(chargeBatches.tenantId, tenantId),
+                eq(chargeBatches.siteId, body.siteId),
+                eq(chargeBatches.period, period),
+                eq(chargeBatches.chargeTypeId, devirType.id),
+                eq(chargeBatches.status, "POSTED"),
+              ),
+            )
+        ).filter((b) => carrySourceOf(b.description));
+        const sourcePeriod = carrySourceOf(carryBatch?.description);
+        if (carryBatch && sourcePeriod) {
+          const source = (
+            await loadPeriodCharges(tx, {
+              tenantId,
+              siteId: body.siteId,
+              period: sourcePeriod,
+              unitId: body.unitId,
+            })
+          ).filter((c) => CARRY_TYPES.has(c.typeCode) && !money(c.openAmount).isZero());
+          const carryTotal = source.reduce((acc, c) => acc.plus(money(c.openAmount)), Money.zero());
+          if (!carryTotal.isZero()) {
+            const [row] = await tx
+              .insert(charges)
+              .values({
+                tenantId,
+                siteId: body.siteId,
+                unitId: body.unitId,
+                chargeBatchId: carryBatch.id,
+                chargeTypeId: devirType.id,
+                period,
+                amount: moneyToString(carryTotal),
+                openAmount: moneyToString(carryTotal),
+                dueDate: carryBatch.dueDate,
+                status: "OPEN",
+                description: (carryBatch.description ?? "").replace(/\s*←.*$/, ""),
+                createdBy: request.authUser.id,
+              })
+              .returning();
+            insertedIds.push(row.id);
+            await tx
+              .update(charges)
+              .set({
+                openAmount: "0.00",
+                status: "CARRIED_FORWARD",
+                updatedAt: new Date(),
+                updatedBy: request.authUser.id,
+              })
+              .where(inArray(charges.id, source.map((c) => c.id)));
+          }
         }
 
         if (insertedIds.length === 0) {
@@ -2042,10 +2062,10 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
             SELECT p.first_name || ' ' || p.last_name
             FROM (
               SELECT person_id, start_date FROM unit_occupancy
-              WHERE unit_id = u.id AND tenant_id = $1
+              WHERE unit_id = u.id AND tenant_id = $1 AND (end_date IS NULL OR end_date > now())
               UNION ALL
               SELECT person_id, start_date FROM unit_ownership
-              WHERE unit_id = u.id AND tenant_id = $1
+              WHERE unit_id = u.id AND tenant_id = $1 AND (end_date IS NULL OR end_date > now())
             ) links
             JOIN person p ON p.id = links.person_id
             ORDER BY links.start_date DESC

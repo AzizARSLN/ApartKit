@@ -1,7 +1,7 @@
-import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { db } from "../../db/client.js";
+import { db, type DbTransaction } from "../../db/client.js";
 import {
   blocks,
   parkingAssignments,
@@ -19,6 +19,8 @@ import { sites } from "../../db/schema/index.js";
 import { AppError } from "../../shared/errors/app-error.js";
 import { computeParkingRotation, type ParkingArea, type SpotType } from "./rotation.js";
 
+type Executor = typeof db | DbTransaction;
+
 const ZoneTypeSchema = z.enum(["COVERED", "OPEN"]);
 const SpotTypeSchema = z.enum(["STANDARD", "DISABLED", "EV", "MOTORCYCLE"]);
 const SpotStatusSchema = z.enum(["ACTIVE", "MAINTENANCE", "RESERVED"]);
@@ -26,6 +28,65 @@ const VehicleTypeSchema = z.enum(["AUTOMOBILE", "SUV", "MOTORCYCLE", "ELECTRIC",
 const CurrentAreaSchema = z.enum(["COVERED", "OPEN", "NONE"]);
 const PrioritySchema = z.enum(["NORMAL", "DISABLED"]);
 const RequestStatusSchema = z.enum(["PENDING", "APPROVED", "WAITLIST", "REJECTED", "CANCELLED"]);
+
+const DateInputSchema = z.string().trim().min(8).pipe(z.coerce.date());
+const LIVE_REQUEST_STATUSES = ["PENDING", "WAITLIST", "APPROVED"];
+
+function isUniqueViolation(error: unknown): boolean {
+  for (let e = error as { code?: string; cause?: unknown } | undefined;e;e = e.cause as typeof e) {
+    if (e.code === "23505") return true;
+  }
+  return false;
+}
+
+function spotNoTaken(spotNo: string): AppError {
+  return new AppError("SPOT_NO_EXISTS", `${spotNo} numarası bu alanda zaten var. Başka bir numara girin.`, 409);
+}
+
+/** Aynı sitenin otopark yazmalarını sıraya sokar. */
+async function lockSiteParking(tx: DbTransaction, siteId: number): Promise<void> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('parking'), ${siteId}::int)`);
+}
+
+/** Boşluk ve yazım farkı aynı plakayı iki kayıt yapmasın. */
+const plateKey = (plate: string) => plate.replace(/\s+/g, "").toUpperCase();
+
+async function assertPlateFree(
+  executor: Executor,
+  input: { tenantId: number; siteId: number; termYear: number; plate: string; exceptRequestId?: number },
+): Promise<void> {
+  const rows = await executor
+    .select({ id: parkingRequests.id, plate: parkingRequests.plate, unitNo: units.unitNo })
+    .from(parkingRequests)
+    .innerJoin(units, eq(units.id, parkingRequests.unitId))
+    .where(
+      and(
+        eq(parkingRequests.tenantId, input.tenantId),
+        eq(parkingRequests.siteId, input.siteId),
+        eq(parkingRequests.termYear, input.termYear),
+        inArray(parkingRequests.status, LIVE_REQUEST_STATUSES),
+      ),
+    );
+  const clash = rows.find(
+    (r) => r.id !== input.exceptRequestId && plateKey(r.plate) === plateKey(input.plate),
+  );
+  if (clash) {
+    throw new AppError(
+      "DUPLICATE_REQUEST",
+      `${clash.plate} plakası için ${input.termYear} yılında Daire ${clash.unitNo} adına talep var. O talebi düzenleyin.`,
+      409,
+    );
+  }
+}
+
+/** Yeri boşalan talebi yeniden değerlendirmeye alır. */
+async function reopenRequest(tx: DbTransaction, tenantId: number, requestId: number | null): Promise<void> {
+  if (!requestId) return;
+  await tx
+    .update(parkingRequests)
+    .set({ status: "PENDING", assignedSpotId: null })
+    .where(and(eq(parkingRequests.id, requestId), eq(parkingRequests.tenantId, tenantId)));
+}
 
 async function ensureDefaultZones(tenantId: number, siteId: number) {
   const existing = await db
@@ -79,6 +140,15 @@ async function resolveSiteId(tenantId: number, siteId?: number): Promise<number>
 
 function normalizePlate(plate: string): string {
   return plate.trim().replace(/\s+/g, " ").toUpperCase();
+}
+
+function auditMeta(request: { ip: string; headers: Record<string, unknown>; authUser: { id: number } }) {
+  const agent = request.headers["user-agent"];
+  return {
+    userId: request.authUser.id,
+    ipAddress: request.ip,
+    userAgent: typeof agent === "string" ? agent : null,
+  };
 }
 
 export async function parkingRoutes(app: FastifyInstance): Promise<void> {
@@ -143,7 +213,9 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           sortOrder: body.sortOrder,
           note: body.note ?? null,
         })
+        .onConflictDoNothing()
         .returning();
+      if (!created) throw spotNoTaken(body.spotNo.toUpperCase());
 
       await writeAudit(db, {
         tenantId,
@@ -200,7 +272,20 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
       });
 
       const created = await db.insert(parkingSpots).values(values).onConflictDoNothing().returning();
-      return reply.status(201).send({ createdCount: created.length, items: created });
+      if (created.length > 0) {
+        await writeAudit(db, {
+          tenantId,
+          siteId: zone.siteId,
+          ...auditMeta(request),
+          action: "PARKING_SPOT_BULK_CREATE",
+          entityType: "parking_zone",
+          entityId: zone.id,
+          newData: { spotNos: created.map((c) => c.spotNo) },
+        });
+      }
+      return reply
+        .status(201)
+        .send({ createdCount: created.length, skippedCount: values.length - created.length, items: created });
     },
   );
 
@@ -231,8 +316,20 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           ...(body.note !== undefined ? { note: body.note } : {}),
         })
         .where(and(eq(parkingSpots.id, id), eq(parkingSpots.tenantId, tenantId)))
-        .returning();
+        .returning()
+        .catch((error: unknown) => {
+          throw isUniqueViolation(error) ? spotNoTaken(body.spotNo?.toUpperCase() ?? "") : error;
+        });
       if (!updated) throw new AppError("SPOT_NOT_FOUND", "Park yeri bulunamadı.", 404);
+      await writeAudit(db, {
+        tenantId,
+        siteId: updated.siteId,
+        ...auditMeta(request),
+        action: "PARKING_SPOT_UPDATE",
+        entityType: "parking_spot",
+        entityId: updated.id,
+        newData: updated,
+      });
       return updated;
     },
   );
@@ -244,12 +341,40 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
     async (request) => {
       const tenantId = getTenantId(request);
       const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
-      const [deleted] = await db
-        .delete(parkingSpots)
-        .where(and(eq(parkingSpots.id, id), eq(parkingSpots.tenantId, tenantId)))
-        .returning();
-      if (!deleted) throw new AppError("SPOT_NOT_FOUND", "Park yeri bulunamadı.", 404);
-      return { ok: true, id: deleted.id };
+      return db.transaction(async (tx) => {
+        const [spot] = await tx
+          .select()
+          .from(parkingSpots)
+          .where(and(eq(parkingSpots.id, id), eq(parkingSpots.tenantId, tenantId)))
+          .limit(1);
+        if (!spot) throw new AppError("SPOT_NOT_FOUND", "Park yeri bulunamadı.", 404);
+        await lockSiteParking(tx, spot.siteId);
+
+        // Silme, tahsis kayıtlarını da götürür; geçmiş dağıtım kaybolmasın.
+        const used = await tx
+          .selectDistinct({ year: parkingAssignments.termYear })
+          .from(parkingAssignments)
+          .where(eq(parkingAssignments.spotId, id));
+        if (used.length > 0) {
+          const years = used.map((u) => u.year).sort().join(", ");
+          throw new AppError(
+            "SPOT_IN_USE",
+            `${spot.spotNo} yerinin tahsis kaydı var (${years}), silinemez. Kullanımdan kaldırmak için durumunu "Bakımda" yapın.`,
+            409,
+          );
+        }
+        await tx.delete(parkingSpots).where(eq(parkingSpots.id, id));
+        await writeAudit(tx, {
+          tenantId,
+          siteId: spot.siteId,
+          ...auditMeta(request),
+          action: "PARKING_SPOT_DELETE",
+          entityType: "parking_spot",
+          entityId: id,
+          oldData: spot,
+        });
+        return { ok: true, id };
+      });
     },
   );
 
@@ -316,7 +441,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           currentArea: CurrentAreaSchema.default("NONE"),
           currentSpotId: z.coerce.number().int().positive().nullable().optional(),
           requestedArea: ZoneTypeSchema,
-          requestDate: z.string().min(4),
+          requestDate: DateInputSchema,
           priority: PrioritySchema.default("NORMAL"),
           note: z.string().max(1000).optional(),
         })
@@ -330,26 +455,31 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
         .limit(1);
       if (!unit) throw new AppError("UNIT_NOT_FOUND", "Daire bulunamadı.", 404);
 
-      const [created] = await db
-        .insert(parkingRequests)
-        .values({
-          tenantId,
-          siteId,
-          unitId: body.unitId,
-          termYear: body.termYear,
-          vehicleType: body.vehicleType,
-          plate: normalizePlate(body.plate),
-          vehicleModel: body.vehicleModel ?? null,
-          currentArea: body.currentArea,
-          currentSpotId: body.currentSpotId ?? null,
-          requestedArea: body.requestedArea,
-          requestDate: new Date(body.requestDate),
-          priority: body.priority,
-          status: "PENDING",
-          note: body.note ?? null,
-          createdBy: request.authUser.id,
-        })
-        .returning();
+      const created = await db.transaction(async (tx) => {
+        await lockSiteParking(tx, siteId);
+        await assertPlateFree(tx, { tenantId, siteId, termYear: body.termYear, plate: body.plate });
+        const [row] = await tx
+          .insert(parkingRequests)
+          .values({
+            tenantId,
+            siteId,
+            unitId: body.unitId,
+            termYear: body.termYear,
+            vehicleType: body.vehicleType,
+            plate: normalizePlate(body.plate),
+            vehicleModel: body.vehicleModel ?? null,
+            currentArea: body.currentArea,
+            currentSpotId: body.currentSpotId ?? null,
+            requestedArea: body.requestedArea,
+            requestDate: body.requestDate,
+            priority: body.priority,
+            status: "PENDING",
+            note: body.note ?? null,
+            createdBy: request.authUser.id,
+          })
+          .returning();
+        return row;
+      });
 
       await writeAudit(db, {
         tenantId,
@@ -381,12 +511,28 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           vehicleModel: z.string().trim().max(120).nullable().optional(),
           currentArea: CurrentAreaSchema.optional(),
           requestedArea: ZoneTypeSchema.optional(),
-          requestDate: z.string().min(4).optional(),
+          requestDate: DateInputSchema.optional(),
           priority: PrioritySchema.optional(),
           status: RequestStatusSchema.optional(),
           note: z.string().max(1000).nullable().optional(),
         })
         .parse(request.body);
+
+      const [current] = await db
+        .select()
+        .from(parkingRequests)
+        .where(and(eq(parkingRequests.id, id), eq(parkingRequests.tenantId, tenantId)))
+        .limit(1);
+      if (!current) throw new AppError("REQUEST_NOT_FOUND", "Otopark talebi bulunamadı.", 404);
+      if (body.plate !== undefined) {
+        await assertPlateFree(db, {
+          tenantId,
+          siteId: current.siteId,
+          termYear: current.termYear,
+          plate: body.plate,
+          exceptRequestId: id,
+        });
+      }
 
       const [updated] = await db
         .update(parkingRequests)
@@ -396,7 +542,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           ...(body.vehicleModel !== undefined ? { vehicleModel: body.vehicleModel } : {}),
           ...(body.currentArea !== undefined ? { currentArea: body.currentArea } : {}),
           ...(body.requestedArea !== undefined ? { requestedArea: body.requestedArea } : {}),
-          ...(body.requestDate !== undefined ? { requestDate: new Date(body.requestDate) } : {}),
+          ...(body.requestDate !== undefined ? { requestDate: body.requestDate } : {}),
           ...(body.priority !== undefined ? { priority: body.priority } : {}),
           ...(body.status !== undefined ? { status: body.status } : {}),
           ...(body.note !== undefined ? { note: body.note } : {}),
@@ -404,6 +550,16 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
         .where(and(eq(parkingRequests.id, id), eq(parkingRequests.tenantId, tenantId)))
         .returning();
       if (!updated) throw new AppError("REQUEST_NOT_FOUND", "Otopark talebi bulunamadı.", 404);
+      await writeAudit(db, {
+        tenantId,
+        siteId: updated.siteId,
+        ...auditMeta(request),
+        action: "PARKING_REQUEST_UPDATE",
+        entityType: "parking_request",
+        entityId: id,
+        oldData: current,
+        newData: updated,
+      });
       return updated;
     },
   );
@@ -415,12 +571,36 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
     async (request) => {
       const tenantId = getTenantId(request);
       const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
-      const [deleted] = await db
-        .delete(parkingRequests)
-        .where(and(eq(parkingRequests.id, id), eq(parkingRequests.tenantId, tenantId)))
-        .returning();
-      if (!deleted) throw new AppError("REQUEST_NOT_FOUND", "Otopark talebi bulunamadı.", 404);
-      return { ok: true, id: deleted.id };
+      return db.transaction(async (tx) => {
+        const [held] = await tx
+          .select({ spotNo: parkingSpots.spotNo })
+          .from(parkingAssignments)
+          .innerJoin(parkingSpots, eq(parkingSpots.id, parkingAssignments.spotId))
+          .where(and(eq(parkingAssignments.requestId, id), eq(parkingAssignments.tenantId, tenantId)))
+          .limit(1);
+        if (held) {
+          throw new AppError(
+            "REQUEST_HAS_SPOT",
+            `Bu talebe ${held.spotNo} verildi. Talebi silmeden önce yeri boşaltın.`,
+            409,
+          );
+        }
+        const [deleted] = await tx
+          .delete(parkingRequests)
+          .where(and(eq(parkingRequests.id, id), eq(parkingRequests.tenantId, tenantId)))
+          .returning();
+        if (!deleted) throw new AppError("REQUEST_NOT_FOUND", "Otopark talebi bulunamadı.", 404);
+        await writeAudit(tx, {
+          tenantId,
+          siteId: deleted.siteId,
+          ...auditMeta(request),
+          action: "PARKING_REQUEST_DELETE",
+          entityType: "parking_request",
+          entityId: id,
+          oldData: deleted,
+        });
+        return { ok: true, id };
+      });
     },
   );
 
@@ -454,7 +634,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           title: z.string().trim().min(2).max(200),
           startUnitNo: z.string().trim().min(1).max(32).default("1"),
           decisionNo: z.string().trim().max(32).optional(),
-          decisionDate: z.string().optional(),
+          decisionDate: DateInputSchema.optional(),
           note: z.string().max(1000).optional(),
         })
         .parse(request.body);
@@ -479,7 +659,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
             title: body.title,
             startUnitNo: body.startUnitNo,
             decisionNo: body.decisionNo ?? existing.decisionNo,
-            decisionDate: body.decisionDate ? new Date(body.decisionDate) : existing.decisionDate,
+            decisionDate: body.decisionDate ?? existing.decisionDate,
             note: body.note ?? existing.note,
           })
           .where(eq(parkingRotationPlans.id, existing.id))
@@ -496,7 +676,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           title: body.title,
           startUnitNo: body.startUnitNo,
           decisionNo: body.decisionNo ?? null,
-          decisionDate: body.decisionDate ? new Date(body.decisionDate) : null,
+          decisionDate: body.decisionDate ?? null,
           status: "DRAFT",
           note: body.note ?? null,
           createdBy: request.authUser.id,
@@ -578,57 +758,138 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           plate: z.string().trim().max(24).optional(),
           vehicleModel: z.string().trim().max(120).optional(),
           note: z.string().max(500).optional(),
+          /** Dolu yeri başka daireye vermek bilinçli onay ister. */
+          replace: z.boolean().default(false),
         })
         .parse(request.body);
       const siteId = await resolveSiteId(tenantId, request.activeSiteId ?? body.siteId);
 
-      const [existing] = await db
-        .select()
-        .from(parkingAssignments)
-        .where(
-          and(
-            eq(parkingAssignments.siteId, siteId),
-            eq(parkingAssignments.termYear, body.termYear),
-            eq(parkingAssignments.spotId, body.spotId),
-          ),
-        )
-        .limit(1);
+      return db.transaction(async (tx) => {
+        await lockSiteParking(tx, siteId);
 
-      if (existing) {
-        const [updated] = await db
-          .update(parkingAssignments)
-          .set({
-            unitId: body.unitId,
-            vehicleType: body.vehicleType,
-            plate: body.plate ? normalizePlate(body.plate) : null,
-            vehicleModel: body.vehicleModel ?? null,
-            rotationAction: "MANUAL",
-            status: "ACTIVE",
-            note: body.note ?? null,
-          })
-          .where(eq(parkingAssignments.id, existing.id))
-          .returning();
-        return updated;
-      }
+        const [spot] = await tx
+          .select()
+          .from(parkingSpots)
+          .where(
+            and(
+              eq(parkingSpots.id, body.spotId),
+              eq(parkingSpots.tenantId, tenantId),
+              eq(parkingSpots.siteId, siteId),
+            ),
+          )
+          .limit(1);
+        if (!spot) throw new AppError("SPOT_NOT_FOUND", "Park yeri bulunamadı.", 404);
+        if (spot.status === "MAINTENANCE") {
+          throw new AppError("SPOT_IN_MAINTENANCE", `${spot.spotNo} bakımda. Önce durumunu "Aktif" yapın.`, 409);
+        }
 
-      const [created] = await db
-        .insert(parkingAssignments)
-        .values({
-          tenantId,
-          siteId,
-          termYear: body.termYear,
-          spotId: body.spotId,
+        const [unit] = await tx
+          .select()
+          .from(units)
+          .where(and(eq(units.id, body.unitId), eq(units.tenantId, tenantId), eq(units.siteId, siteId)))
+          .limit(1);
+        if (!unit) throw new AppError("UNIT_NOT_FOUND", "Daire bulunamadı.", 404);
+
+        const termRows = await tx
+          .select({ row: parkingAssignments, spotNo: parkingSpots.spotNo, unitNo: units.unitNo })
+          .from(parkingAssignments)
+          .innerJoin(parkingSpots, eq(parkingSpots.id, parkingAssignments.spotId))
+          .innerJoin(units, eq(units.id, parkingAssignments.unitId))
+          .where(
+            and(
+              eq(parkingAssignments.tenantId, tenantId),
+              eq(parkingAssignments.siteId, siteId),
+              eq(parkingAssignments.termYear, body.termYear),
+            ),
+          );
+        const existing = termRows.find((t) => t.row.spotId === body.spotId);
+        if (existing && existing.row.unitId !== body.unitId && !body.replace) {
+          throw new AppError(
+            "SPOT_OCCUPIED",
+            `${spot.spotNo} şu anda Daire ${existing.unitNo} adına kayıtlı. Önce yeri boşaltın.`,
+            409,
+          );
+        }
+
+        const plate = body.plate ? normalizePlate(body.plate) : null;
+        const clash = plate
+          ? termRows.find(
+            (t) => t.row.spotId !== body.spotId && t.row.plate && plateKey(t.row.plate) === plateKey(plate),
+          )
+          : undefined;
+        if (clash) {
+          throw new AppError(
+            "PLATE_ALREADY_PARKED",
+            `${plate} plakasına zaten ${clash.spotNo} verildi (Daire ${clash.unitNo}).`,
+            409,
+          );
+        }
+
+        const liveRequests = await tx
+          .select()
+          .from(parkingRequests)
+          .where(
+            and(
+              eq(parkingRequests.tenantId, tenantId),
+              eq(parkingRequests.siteId, siteId),
+              eq(parkingRequests.termYear, body.termYear),
+              eq(parkingRequests.unitId, body.unitId),
+              inArray(parkingRequests.status, LIVE_REQUEST_STATUSES),
+            ),
+          );
+        const match = plate ? liveRequests.find((r) => plateKey(r.plate) === plateKey(plate)) : undefined;
+        const sameUnit = existing?.row.unitId === body.unitId;
+        if (existing && existing.row.requestId !== (match?.id ?? null)) {
+          await reopenRequest(tx, tenantId, existing.row.requestId);
+        }
+
+        const values = {
           unitId: body.unitId,
+          requestId: match?.id ?? null,
           vehicleType: body.vehicleType,
-          plate: body.plate ? normalizePlate(body.plate) : null,
-          vehicleModel: body.vehicleModel ?? null,
+          plate,
+          vehicleModel:
+            body.vehicleModel ?? match?.vehicleModel ?? (sameUnit ? (existing?.row.vehicleModel ?? null) : null),
+          previousArea: sameUnit ? (existing?.row.previousArea ?? null) : (match?.currentArea ?? null),
           rotationAction: "MANUAL",
           status: "ACTIVE",
-          note: body.note ?? null,
-          createdBy: request.authUser.id,
-        })
-        .returning();
-      return created;
+          note: body.note ?? (sameUnit ? (existing?.row.note ?? null) : null),
+        };
+        const [saved] = existing
+          ? await tx
+            .update(parkingAssignments)
+            .set(values)
+            .where(eq(parkingAssignments.id, existing.row.id))
+            .returning()
+          : await tx
+            .insert(parkingAssignments)
+            .values({
+              ...values,
+              tenantId,
+              siteId,
+              termYear: body.termYear,
+              spotId: body.spotId,
+              createdBy: request.authUser.id,
+            })
+            .returning();
+        if (match) {
+          await tx
+            .update(parkingRequests)
+            .set({ status: "APPROVED", assignedSpotId: body.spotId })
+            .where(eq(parkingRequests.id, match.id));
+        }
+        await writeAudit(tx, {
+          tenantId,
+          siteId,
+          ...auditMeta(request),
+          action: "PARKING_ASSIGN_MANUAL",
+          entityType: "parking_assignment",
+          entityId: saved.id,
+          oldData: existing?.row,
+          newData: saved,
+        });
+        return saved;
+      });
     },
   );
 
@@ -639,73 +900,109 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
     async (request) => {
       const tenantId = getTenantId(request);
       const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
-      const [deleted] = await db
-        .delete(parkingAssignments)
-        .where(and(eq(parkingAssignments.id, id), eq(parkingAssignments.tenantId, tenantId)))
-        .returning();
-      if (!deleted) throw new AppError("ASSIGNMENT_NOT_FOUND", "Tahsis kaydı bulunamadı.", 404);
-      return { ok: true, id: deleted.id };
+      return db.transaction(async (tx) => {
+        const [deleted] = await tx
+          .delete(parkingAssignments)
+          .where(and(eq(parkingAssignments.id, id), eq(parkingAssignments.tenantId, tenantId)))
+          .returning();
+        if (!deleted) throw new AppError("ASSIGNMENT_NOT_FOUND", "Tahsis kaydı bulunamadı.", 404);
+        await reopenRequest(tx, tenantId, deleted.requestId);
+        await writeAudit(tx, {
+          tenantId,
+          siteId: deleted.siteId,
+          ...auditMeta(request),
+          action: "PARKING_RELEASE",
+          entityType: "parking_assignment",
+          entityId: id,
+          oldData: deleted,
+        });
+        return { ok: true, id };
+      });
     },
   );
 
-  async function buildRotationPreview(params: {
+  async function buildRotationPreview(executor: Executor, params: {
     tenantId: number;
     siteId: number;
     termYear: number;
     startUnitNo: string;
   }) {
     const { tenantId, siteId, termYear, startUnitNo } = params;
-    await ensureDefaultZones(tenantId, siteId);
 
-    const [spotRows, unitRows, prevRows, reqRows] = await Promise.all([
-      db
-        .select({
-          id: parkingSpots.id,
-          zoneType: parkingZones.zoneType,
-          spotNo: parkingSpots.spotNo,
-          spotType: parkingSpots.spotType,
-          sortOrder: parkingSpots.sortOrder,
-          status: parkingSpots.status,
-        })
-        .from(parkingSpots)
-        .innerJoin(parkingZones, eq(parkingZones.id, parkingSpots.zoneId))
-        .where(and(eq(parkingSpots.tenantId, tenantId), eq(parkingSpots.siteId, siteId))),
-      db
-        .select({ id: units.id, unitNo: units.unitNo })
-        .from(units)
-        .where(and(eq(units.tenantId, tenantId), eq(units.siteId, siteId))),
-      db
-        .select({
-          unitId: parkingAssignments.unitId,
-          spotId: parkingAssignments.spotId,
-          area: parkingZones.zoneType,
-          plate: parkingAssignments.plate,
-          vehicleType: parkingAssignments.vehicleType,
-          vehicleModel: parkingAssignments.vehicleModel,
-        })
-        .from(parkingAssignments)
-        .innerJoin(parkingSpots, eq(parkingSpots.id, parkingAssignments.spotId))
-        .innerJoin(parkingZones, eq(parkingZones.id, parkingSpots.zoneId))
-        .where(
-          and(
-            eq(parkingAssignments.tenantId, tenantId),
-            eq(parkingAssignments.siteId, siteId),
-            eq(parkingAssignments.termYear, termYear - 1),
-            eq(parkingAssignments.status, "ACTIVE"),
-          ),
+    const spotRows = await executor
+      .select({
+        id: parkingSpots.id,
+        zoneType: parkingZones.zoneType,
+        spotNo: parkingSpots.spotNo,
+        spotType: parkingSpots.spotType,
+        sortOrder: parkingSpots.sortOrder,
+        status: parkingSpots.status,
+      })
+      .from(parkingSpots)
+      .innerJoin(parkingZones, eq(parkingZones.id, parkingSpots.zoneId))
+      .where(and(eq(parkingSpots.tenantId, tenantId), eq(parkingSpots.siteId, siteId)));
+    const unitRows = await executor
+      .select({ id: units.id, unitNo: units.unitNo })
+      .from(units)
+      .where(and(eq(units.tenantId, tenantId), eq(units.siteId, siteId)));
+    if (!unitRows.some((u) => u.unitNo.toLocaleLowerCase("tr") === startUnitNo.toLocaleLowerCase("tr"))) {
+      throw new AppError("START_UNIT_NOT_FOUND", `Daire ${startUnitNo} bu sitede yok. Listeden bir daire seçin.`, 400);
+    }
+    const prevRows = await executor
+      .select({
+        unitId: parkingAssignments.unitId,
+        spotId: parkingAssignments.spotId,
+        area: parkingZones.zoneType,
+        plate: parkingAssignments.plate,
+        vehicleType: parkingAssignments.vehicleType,
+        vehicleModel: parkingAssignments.vehicleModel,
+      })
+      .from(parkingAssignments)
+      .innerJoin(parkingSpots, eq(parkingSpots.id, parkingAssignments.spotId))
+      .innerJoin(parkingZones, eq(parkingZones.id, parkingSpots.zoneId))
+      .where(
+        and(
+          eq(parkingAssignments.tenantId, tenantId),
+          eq(parkingAssignments.siteId, siteId),
+          eq(parkingAssignments.termYear, termYear - 1),
+          eq(parkingAssignments.status, "ACTIVE"),
         ),
-      db
-        .select()
-        .from(parkingRequests)
-        .where(
-          and(
-            eq(parkingRequests.tenantId, tenantId),
-            eq(parkingRequests.siteId, siteId),
-            eq(parkingRequests.termYear, termYear),
-            inArray(parkingRequests.status, ["PENDING", "WAITLIST", "APPROVED"]),
-          ),
+      );
+    const pinnedRows = await executor
+      .select({
+        spotId: parkingAssignments.spotId,
+        spotNo: parkingSpots.spotNo,
+        area: parkingZones.zoneType,
+        unitId: parkingAssignments.unitId,
+        requestId: parkingAssignments.requestId,
+        vehicleType: parkingAssignments.vehicleType,
+        plate: parkingAssignments.plate,
+        vehicleModel: parkingAssignments.vehicleModel,
+        previousArea: parkingAssignments.previousArea,
+        note: parkingAssignments.note,
+      })
+      .from(parkingAssignments)
+      .innerJoin(parkingSpots, eq(parkingSpots.id, parkingAssignments.spotId))
+      .innerJoin(parkingZones, eq(parkingZones.id, parkingSpots.zoneId))
+      .where(
+        and(
+          eq(parkingAssignments.tenantId, tenantId),
+          eq(parkingAssignments.siteId, siteId),
+          eq(parkingAssignments.termYear, termYear),
+          eq(parkingAssignments.rotationAction, "MANUAL"),
         ),
-    ]);
+      );
+    const reqRows = await executor
+      .select()
+      .from(parkingRequests)
+      .where(
+        and(
+          eq(parkingRequests.tenantId, tenantId),
+          eq(parkingRequests.siteId, siteId),
+          eq(parkingRequests.termYear, termYear),
+          inArray(parkingRequests.status, LIVE_REQUEST_STATUSES),
+        ),
+      );
 
     const activeSpots = spotRows
       .filter((s) => s.status === "ACTIVE")
@@ -736,6 +1033,11 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
         requestDate: r.requestDate.toISOString(),
         priority: r.priority as "NORMAL" | "DISABLED",
       })),
+      pinned: pinnedRows.map((p) => ({
+        ...p,
+        area: p.area as ParkingArea,
+        previousArea: p.previousArea as ParkingArea | "NONE" | null,
+      })),
     });
   }
 
@@ -753,7 +1055,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
         })
         .parse(request.body);
       const siteId = await resolveSiteId(tenantId, request.activeSiteId ?? body.siteId);
-      const result = await buildRotationPreview({
+      const result = await buildRotationPreview(db, {
         tenantId,
         siteId,
         termYear: body.termYear,
@@ -776,21 +1078,17 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           startUnitNo: z.string().trim().min(1).max(32),
           title: z.string().trim().min(2).max(200).optional(),
           decisionNo: z.string().trim().max(32).optional(),
-          decisionDate: z.string().optional(),
+          decisionDate: DateInputSchema.optional(),
           note: z.string().max(1000).optional(),
           finalize: z.boolean().optional(),
+          /** Kesinleşmiş planı yeniden dağıtmak için bilinçli onay. */
+          reopen: z.boolean().default(false),
         })
         .parse(request.body);
       const siteId = await resolveSiteId(tenantId, request.activeSiteId ?? body.siteId);
 
-      const preview = await buildRotationPreview({
-        tenantId,
-        siteId,
-        termYear: body.termYear,
-        startUnitNo: body.startUnitNo,
-      });
-
-      const plan = await db.transaction(async (tx) => {
+      const { plan, preview } = await db.transaction(async (tx) => {
+        await lockSiteParking(tx, siteId);
         const [existingPlan] = await tx
           .select()
           .from(parkingRotationPlans)
@@ -801,6 +1099,19 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
             ),
           )
           .limit(1);
+        if (existingPlan?.status === "FINALIZED" && !body.reopen) {
+          throw new AppError(
+            "PLAN_FINALIZED",
+            `${body.termYear} dağıtımı kesinleşmiş. Değiştirmek için yeniden açmayı onaylayın.`,
+            409,
+          );
+        }
+        const preview = await buildRotationPreview(tx, {
+          tenantId,
+          siteId,
+          termYear: body.termYear,
+          startUnitNo: body.startUnitNo,
+        });
 
         const title = body.title ?? `${body.termYear} Yılı Otopark Rotasyon Planı`;
         let savedPlan;
@@ -811,10 +1122,10 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
               title,
               startUnitNo: body.startUnitNo,
               decisionNo: body.decisionNo ?? existingPlan.decisionNo,
-              decisionDate: body.decisionDate ? new Date(body.decisionDate) : existingPlan.decisionDate,
+              decisionDate: body.decisionDate ?? existingPlan.decisionDate,
               note: body.note ?? existingPlan.note,
-              status: body.finalize ? "FINALIZED" : existingPlan.status,
-              finalizedAt: body.finalize ? new Date() : existingPlan.finalizedAt,
+              status: body.finalize ? "FINALIZED" : "DRAFT",
+              finalizedAt: body.finalize ? new Date() : null,
             })
             .where(eq(parkingRotationPlans.id, existingPlan.id))
             .returning();
@@ -828,7 +1139,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
               title,
               startUnitNo: body.startUnitNo,
               decisionNo: body.decisionNo ?? null,
-              decisionDate: body.decisionDate ? new Date(body.decisionDate) : null,
+              decisionDate: body.decisionDate ?? null,
               note: body.note ?? null,
               status: body.finalize ? "FINALIZED" : "DRAFT",
               finalizedAt: body.finalize ? new Date() : null,
@@ -837,7 +1148,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
             .returning();
         }
 
-        // Replace assignments for this term
+        // Elle yapılan tahsisler kalır; yalnızca dağıtımın kendi kayıtları yenilenir.
         await tx
           .delete(parkingAssignments)
           .where(
@@ -845,12 +1156,14 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
               eq(parkingAssignments.tenantId, tenantId),
               eq(parkingAssignments.siteId, siteId),
               eq(parkingAssignments.termYear, body.termYear),
+              ne(parkingAssignments.rotationAction, "MANUAL"),
             ),
           );
 
-        if (preview.assignments.length > 0) {
+        const planned = preview.assignments.filter((a) => a.rotationAction !== "MANUAL");
+        if (planned.length > 0) {
           await tx.insert(parkingAssignments).values(
-            preview.assignments.map((a) => ({
+            planned.map((a) => ({
               tenantId,
               siteId,
               planId: savedPlan.id,
@@ -892,7 +1205,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           }
         }
 
-        return savedPlan;
+        return { plan: savedPlan, preview };
       });
 
       await writeAudit(db, {
