@@ -6,7 +6,7 @@ cd /d "%~dp0"
 set "SERVER_HOST=187.124.7.247"
 set "SERVER_USER=root"
 set "REMOTE_DIR=/opt/apartkit"
-set "APP_PORT=87"
+set "APP_PORT=8087"
 set "ARCHIVE=%TEMP%\apartkit-deploy.tar.gz"
 
 echo ========================================
@@ -41,7 +41,7 @@ if errorlevel 1 (
 )
 
 echo [3/4] Sunucuda aciliyor ve Docker Compose yeniden derleniyor...
-ssh -o StrictHostKeyChecking=accept-new %SERVER_USER%@%SERVER_HOST% "trap 'rm -f %REMOTE_DIR%/deploy.tar.gz' EXIT; cd %REMOTE_DIR% && tar -xzf deploy.tar.gz && rm -f deploy.tar.gz deploy.bat start.bat start-backend.bat && if [ ! -f .env ]; then echo '[HATA] Sunucuda .env dosyasi bulunamadi!'; exit 1; fi && printf 'services:\n  nginx:\n    ports: !override\n      - \"%APP_PORT%:80\"\n' > docker-compose.override.yml && docker compose up -d --build && docker compose ps"
+ssh -o StrictHostKeyChecking=accept-new %SERVER_USER%@%SERVER_HOST% "trap 'rm -f %REMOTE_DIR%/deploy.tar.gz' EXIT; cd %REMOTE_DIR% && tar -xzf deploy.tar.gz && rm -f deploy.tar.gz deploy.bat start.bat start-backend.bat && if [ ! -f .env ]; then echo '[HATA] Sunucuda .env dosyasi bulunamadi!'; exit 1; fi && printf 'services:\n  postgres:\n    ports: !override\n      - \"127.0.0.1:5434:5432\"\n  api:\n    ports: !override\n      - \"127.0.0.1:3000:3000\"\n  nginx:\n    ports: !override\n      - \"%APP_PORT%:80\"\n' > docker-compose.override.yml && docker compose up -d --build && docker compose ps && rm -rf backend frontend deploy docs .github README.md LICENSE .env.example .gitignore .dockerignore && chmod 600 .env && echo '[TEMIZLIK] Kaynak dosyalar sunucudan silindi.'"
 if errorlevel 1 (
     if exist "%ARCHIVE%" del /f /q "%ARCHIVE%"
     echo [HATA] Sunucuda deploy basarisiz oldu.
