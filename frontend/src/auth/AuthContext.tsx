@@ -20,6 +20,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           method: "POST",
           body: JSON.stringify({ email, password }),
         });
+        if (result.user.roles.every((role) => role === "OWNER" || role === "RENTER")) {
+          throw new Error("Bu ekran yönetim içindir. Sakin hesabınızla mobil uygulamadan girin.");
+        }
         saveSession(result);
         setSession(result);
       },

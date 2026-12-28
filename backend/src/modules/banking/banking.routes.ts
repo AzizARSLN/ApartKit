@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, count, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { db, pool, type DbTransaction } from "../../db/client.js";
@@ -31,7 +31,7 @@ import {
   paginatedResult,
   paginationOffset,
 } from "../../shared/pagination/pagination.js";
-import { MoneyStringSchema, money, moneyToString } from "../../shared/utils/money.js";
+import { Money, MoneyStringSchema, money, moneyToString } from "../../shared/utils/money.js";
 import { nextChargeStatus, planOldestFirst, planUserSelected } from "../payments/allocation.js";
 import { buildBankFingerprint, normalizeDescription } from "./fingerprint.js";
 import { findIdempotency, hashRequestBody, storeIdempotency } from "./idempotency.js";
@@ -94,7 +94,46 @@ type ScoringContext = {
   candidates: UnitScoreCandidate[];
   mappingByIban: Map<string, number>;
   ibanHistoryByUnit: Map<number, Set<string>>;
+  /** Gönderen adı → daha önce ödemesi işlenen daireler */
+  payerUnits: Map<string, Set<number>>;
 };
+
+type OpenDebt = { total: Money; firstPeriod: string };
+
+/** Dairelerin ödeme alabilecek açık borcu; alacak (eksi) kayıtları hesaba girmez. */
+async function loadOpenDebts(tenantId: number, siteId: number): Promise<Map<number, OpenDebt>> {
+  const rows = await db
+    .select({ unitId: charges.unitId, period: charges.period, openAmount: charges.openAmount })
+    .from(charges)
+    .where(
+      and(
+        eq(charges.tenantId, tenantId),
+        eq(charges.siteId, siteId),
+        inArray(charges.status, ["OPEN", "PARTIAL"]),
+        gt(charges.openAmount, "0"),
+      ),
+    );
+  const debts = new Map<number, OpenDebt>();
+  for (const row of rows) {
+    const prev = debts.get(row.unitId);
+    debts.set(row.unitId, {
+      total: (prev?.total ?? Money.zero()).plus(money(row.openAmount)),
+      firstPeriod: prev && prev.firstPeriod < row.period ? prev.firstPeriod : row.period,
+    });
+  }
+  return debts;
+}
+
+/** Onaylanırsa neyin ters gideceğini baştan söyler. */
+function approvalProblem(
+  txRow: { amount: string; transactionDate: Date },
+  debt: OpenDebt | undefined,
+): "NO_OPEN_CHARGES" | "OVERPAYMENT_NOT_ALLOWED" | "OLDER_THAN_DEBT" | null {
+  if (!debt || debt.total.lte(Money.zero())) return "NO_OPEN_CHARGES";
+  if (money(txRow.amount).gt(debt.total)) return "OVERPAYMENT_NOT_ALLOWED";
+  if (txRow.transactionDate.toISOString().slice(0, 7) < debt.firstPeriod) return "OLDER_THAN_DEBT";
+  return null;
+}
 
 async function nextReceiptNo(
   tx: DbTransaction,
@@ -160,31 +199,13 @@ async function loadScoringContext(tenantId: number, siteId: number): Promise<Sco
       candidates: [],
       mappingByIban: new Map(),
       ibanHistoryByUnit: new Map(),
+      payerUnits: new Map(),
     };
   }
 
   const unitIds = unitRows.map((u) => u.unitId);
 
-  const openChargeRows = await db
-    .select({
-      unitId: charges.unitId,
-      openAmount: charges.openAmount,
-    })
-    .from(charges)
-    .where(
-      and(
-        eq(charges.tenantId, tenantId),
-        eq(charges.siteId, siteId),
-        inArray(charges.unitId, unitIds),
-        inArray(charges.status, ["OPEN", "PARTIAL"]),
-      ),
-    );
-
-  const openTotals = new Map<number, ReturnType<typeof money>>();
-  for (const row of openChargeRows) {
-    const prev = openTotals.get(row.unitId) ?? money("0");
-    openTotals.set(row.unitId, prev.plus(money(row.openAmount)));
-  }
+  const debts = await loadOpenDebts(tenantId, siteId);
 
   const ownershipNames = await db
     .select({
@@ -271,7 +292,7 @@ async function loadScoringContext(tenantId: number, siteId: number): Promise<Sco
   }
 
   const candidates: UnitScoreCandidate[] = unitRows.map((u) => {
-    const openTotal = openTotals.get(u.unitId) ?? money("0");
+    const openTotal = debts.get(u.unitId)?.total ?? Money.zero();
     return {
       unitId: u.unitId,
       blockCode: u.blockCode,
@@ -285,15 +306,40 @@ async function loadScoringContext(tenantId: number, siteId: number): Promise<Sco
     };
   });
 
-  return { candidates, mappingByIban, ibanHistoryByUnit };
+  const collected = await db
+    .selectDistinct({ senderName: bankTransactions.senderName, unitId: bankTransactions.matchedUnitId })
+    .from(bankTransactions)
+    .where(
+      and(
+        eq(bankTransactions.tenantId, tenantId),
+        eq(bankTransactions.siteId, siteId),
+        eq(bankTransactions.matchStatus, "MATCHED"),
+        isNotNull(bankTransactions.senderName),
+        isNotNull(bankTransactions.matchedUnitId),
+      ),
+    );
+  const payerUnits = new Map<string, Set<number>>();
+  for (const row of collected) {
+    const key = normalizeDescription(row.senderName);
+    if (!key || row.unitId === null) continue;
+    payerUnits.set(key, (payerUnits.get(key) ?? new Set<number>()).add(row.unitId));
+  }
+
+  return { candidates, mappingByIban, ibanHistoryByUnit, payerUnits };
 }
 
-function candidatesForIban(ctx: ScoringContext, senderIban: string | null): UnitScoreCandidate[] {
+function candidatesForSender(
+  ctx: ScoringContext,
+  senderIban: string | null,
+  senderName: string | null,
+): UnitScoreCandidate[] {
   const iban = senderIban?.toUpperCase() ?? null;
+  const paidFor = ctx.payerUnits.get(normalizeDescription(senderName));
   return ctx.candidates.map((c) => ({
     ...c,
     hasIbanMapping: Boolean(iban && ctx.mappingByIban.get(iban) === c.unitId),
     hasIbanPaymentHistory: Boolean(iban && ctx.ibanHistoryByUnit.get(c.unitId)?.has(iban)),
+    hasPayerHistory: paidFor?.has(c.unitId) ?? false,
   }));
 }
 
@@ -304,6 +350,7 @@ async function scoreAndUpdateTransaction(
 ): Promise<void> {
   if (txRow.direction !== "IN") return;
   if (txRow.matchStatus === "MATCHED" || txRow.matchStatus === "IGNORED") return;
+  if (txRow.matchClassification === "MANUAL") return;
 
   const result = scoreBankTransaction(
     {
@@ -311,7 +358,7 @@ async function scoreAndUpdateTransaction(
       senderName: txRow.senderName,
       description: txRow.description,
     },
-    candidatesForIban(ctx, txRow.senderIban),
+    candidatesForSender(ctx, txRow.senderIban, txRow.senderName),
   );
 
   await db
@@ -503,6 +550,18 @@ async function collectBankTransactionInTx(
   });
 
   return { paymentId: payment.id, receiptNo, unitId };
+}
+
+/** Yanlış ay seçilip dosya yüklenirse hareketler başka döneme karışmasın. */
+function assertRowsInPeriod(rows: NormalizedBankTransaction[], period: string): void {
+  if (rows.length === 0) throw new AppError("EMPTY_FILE", "Dosyada hesap hareketi bulunamadı.", 400);
+  if (rows.some((r) => r.transactionDate.startsWith(period))) return;
+  const dates = rows.map((r) => r.transactionDate.split("-").reverse().join(".")).reverse();
+  throw new AppError(
+    "WRONG_PERIOD",
+    `Dosyadaki hareketler ${dates[0]} – ${dates[dates.length - 1]} arasında. Soldan o ayın dönemini açıp yükleyin.`,
+    400,
+  );
 }
 
 function fingerprintForRow(bankAccountId: number, row: NormalizedBankTransaction): string {
@@ -1003,6 +1062,7 @@ export async function bankingRoutes(app: FastifyInstance): Promise<void> {
         newCount: rows.length - duplicateCount,
         incomeCount: rows.filter((r) => r.direction === "IN").length,
         expenseCount: rows.filter((r) => r.direction === "OUT").length,
+        outsidePeriodCount: rows.filter((r) => !r.transactionDate.startsWith(period)).length,
         suggestedClosingBalance,
         preview,
       };
@@ -1048,6 +1108,7 @@ export async function bankingRoutes(app: FastifyInstance): Promise<void> {
       const buffer = await file.toBuffer();
       const fileHash = createHash("sha256").update(buffer).digest("hex");
       const { rows, suggestedClosingBalance } = parseBankFileWithMeta(buffer, file.filename);
+      assertRowsInPeriod(rows, period);
 
       const [dupFile] = await db
         .select()
@@ -1214,9 +1275,16 @@ export async function bankingRoutes(app: FastifyInstance): Promise<void> {
         .limit(limit)
         .offset(offset);
 
+      const debts = await loadOpenDebts(tenantId, query.siteId);
       return paginatedResult(
         items.map((row) => ({
           ...row,
+          openDebt: row.matchedUnitId ? moneyToString(debts.get(row.matchedUnitId)?.total ?? Money.zero()) : null,
+          openDebtPeriod: row.matchedUnitId ? (debts.get(row.matchedUnitId)?.firstPeriod ?? null) : null,
+          approvalProblem:
+            row.direction === "IN" && row.matchedUnitId && !["MATCHED", "IGNORED"].includes(row.matchStatus)
+              ? approvalProblem(row, debts.get(row.matchedUnitId))
+              : null,
           suggestedCategoryCode:
             row.direction === "OUT" ? suggestExpenseCategoryCode(row.description) : null,
         })),
@@ -1423,6 +1491,62 @@ export async function bankingRoutes(app: FastifyInstance): Promise<void> {
         skippedCount: result.skipped.length,
         ...result,
       };
+    },
+  );
+
+  // Yöneticinin seçtiği daire; yeniden eşleştirme bunu değiştirmez. unitId null ise seçim kalkar.
+  app.post(
+    "/banking/transactions/:id/assign",
+    { preHandler: [authenticate, requirePermission(Permission.BANKING_RECONCILE)] },
+    async (request) => {
+      const tenantId = getTenantId(request);
+      const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+      const { unitId } = z.object({ unitId: z.number().int().positive().nullable() }).parse(request.body);
+
+      return db.transaction(async (tx) => {
+        const [row] = await tx
+          .select()
+          .from(bankTransactions)
+          .where(and(eq(bankTransactions.id, id), eq(bankTransactions.tenantId, tenantId)))
+          .limit(1)
+          .for("update");
+        if (!row) throw new AppError("NOT_FOUND", "Banka hareketi bulunamadı.", 404);
+        if (row.direction !== "IN") {
+          throw new AppError("INVALID_DIRECTION", "Yalnızca gelen ödemeler daireye bağlanır.", 400);
+        }
+        if (row.matchStatus === "MATCHED") {
+          throw new AppError("ALREADY_MATCHED", "Bu ödeme onaylanmış. Değiştirmek için önce tahsilatı iptal edin.", 409);
+        }
+        if (unitId !== null) {
+          const [unit] = await tx
+            .select({ id: units.id })
+            .from(units)
+            .where(and(eq(units.id, unitId), eq(units.tenantId, tenantId), eq(units.siteId, row.siteId)))
+            .limit(1);
+          if (!unit) throw new AppError("NOT_FOUND", "Daire bulunamadı.", 404);
+        }
+        const [updated] = await tx
+          .update(bankTransactions)
+          .set({
+            matchedUnitId: unitId,
+            matchStatus: unitId === null ? "UNMATCHED" : "SUGGESTED",
+            matchScore: unitId === null ? null : 100,
+            matchClassification: unitId === null ? null : "MANUAL",
+          })
+          .where(eq(bankTransactions.id, id))
+          .returning();
+        await writeAudit(tx, {
+          tenantId,
+          siteId: row.siteId,
+          userId: request.authUser.id,
+          action: "BANK_TX_ASSIGN",
+          entityType: "bank_transaction",
+          entityId: id,
+          oldData: { unitId: row.matchedUnitId, matchStatus: row.matchStatus },
+          newData: { unitId },
+        });
+        return updated;
+      });
     },
   );
 
@@ -1646,6 +1770,7 @@ export async function bankingRoutes(app: FastifyInstance): Promise<void> {
                 eq(charges.tenantId, tenantId),
                 eq(charges.unitId, txRow.matchedUnitId),
                 inArray(charges.status, ["OPEN", "PARTIAL"]),
+                gt(charges.openAmount, "0"),
               ),
             )
             .orderBy(asc(charges.dueDate), asc(charges.id));

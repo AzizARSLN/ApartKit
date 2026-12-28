@@ -2,16 +2,16 @@ import { and, eq, isNull } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { createLoginThrottle } from "./login-throttle.js";
+import { issueSession, normalizeMobile } from "./session.js";
 import { db } from "../../db/client.js";
-import { refreshTokens, userRoles, users } from "../../db/schema/index.js";
+import { refreshTokens, users } from "../../db/schema/index.js";
 import { writeAudit } from "../../shared/audit/audit.js";
 import { authenticate, getTenantId } from "../../shared/auth/auth-guards.js";
-import type { SystemRole } from "../../shared/auth/rbac.js";
 import { AppError } from "../../shared/errors/app-error.js";
-import { hashPassword, hashToken, newRefreshToken, verifyPassword } from "../../shared/utils/crypto.js";
-import { loadEnv } from "../../config/env.js";
+import { hashPassword, hashToken, verifyPassword } from "../../shared/utils/crypto.js";
 
 const LoginSchema = z.object({
+  /** E-posta ya da sakinin cep telefonu */
   email: z
     .string()
     .trim()
@@ -20,10 +20,11 @@ const LoginSchema = z.object({
     .transform((v) => v.toLowerCase())
     .refine(
       (v) =>
+        normalizeMobile(v) !== null ||
         z.string().email().safeParse(v).success ||
         /^[^\s@]+@(localhost|local)$/i.test(v) ||
         /^[^\s@]+@[^\s@]+\.[^\s@]+$/i.test(v),
-      "Geçersiz e-posta",
+      "Geçersiz e-posta veya telefon",
     ),
   password: z.string().min(8),
   tenantId: z.number().int().positive().optional(),
@@ -33,34 +34,13 @@ const RefreshSchema = z.object({
   refreshToken: z.string().min(20),
 });
 
-function parseTtlToMs(ttl: string): number {
-  const match = /^(\d+)([smhd])$/.exec(ttl);
-  if (!match) return 7 * 24 * 60 * 60 * 1000;
-  const n = Number(match[1]);
-  const unit = match[2];
-  const mult = unit === "s" ? 1000 : unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : 86_400_000;
-  return n * mult;
-}
-
-async function loadUserRoles(userId: number, tenantId: number) {
-  const rows = await db
-    .select()
-    .from(userRoles)
-    .where(and(eq(userRoles.userId, userId), eq(userRoles.tenantId, tenantId)));
-  const roles = rows.map((r) => r.role as SystemRole);
-  const siteIds = rows
-    .map((r) => r.siteId)
-    .filter((id): id is number => typeof id === "number");
-  return { roles, siteIds: [...new Set(siteIds)] };
-}
-
 export async function authRoutes(app: FastifyInstance): Promise<void> {
-  const env = loadEnv();
   const loginThrottle = createLoginThrottle();
 
   app.post("/auth/login", async (request) => {
     const body = LoginSchema.parse(request.body);
-    const throttleKey = `${request.ip}|${body.email.toLowerCase()}`;
+    const phone = normalizeMobile(body.email);
+    const throttleKey = `${request.ip}|${phone ?? body.email}`;
     const retryAfterSeconds = loginThrottle.retryAfterSeconds(throttleKey);
     if (retryAfterSeconds > 0) {
       throw new AppError(
@@ -73,7 +53,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     const candidates = await db
       .select()
       .from(users)
-      .where(and(eq(users.email, body.email.toLowerCase()), eq(users.status, "ACTIVE")));
+      .where(and(phone ? eq(users.phone, phone) : eq(users.email, body.email), eq(users.status, "ACTIVE")));
 
     const user =
       body.tenantId != null
@@ -89,37 +69,17 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
         });
       }
       loginThrottle.recordFailure(throttleKey);
-      throw new AppError("INVALID_CREDENTIALS", "E-posta veya şifre hatalı.", 401);
+      throw new AppError("INVALID_CREDENTIALS", "Giriş bilgileri hatalı.", 401);
     }
 
     const ok = await verifyPassword(user.passwordHash, body.password);
     if (!ok) {
       loginThrottle.recordFailure(throttleKey);
-      throw new AppError("INVALID_CREDENTIALS", "E-posta veya şifre hatalı.", 401);
+      throw new AppError("INVALID_CREDENTIALS", "Giriş bilgileri hatalı.", 401);
     }
 
     loginThrottle.clear(throttleKey);
-    const { roles, siteIds } = await loadUserRoles(user.id, user.tenantId);
-    const accessToken = await app.jwt.sign(
-      {
-        sub: user.id,
-        tenantId: user.tenantId,
-        email: user.email,
-        fullName: user.fullName,
-        roles,
-        siteIds,
-      },
-      { expiresIn: env.JWT_ACCESS_TTL },
-    );
-
-    const refreshToken = newRefreshToken();
-    const expiresAt = new Date(Date.now() + parseTtlToMs(env.JWT_REFRESH_TTL));
-    await db.insert(refreshTokens).values({
-      tenantId: user.tenantId,
-      userId: user.id,
-      tokenHash: hashToken(refreshToken),
-      expiresAt,
-    });
+    const session = await issueSession(app, user);
 
     await writeAudit(db, {
       tenantId: user.tenantId,
@@ -131,18 +91,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       userAgent: request.headers["user-agent"],
     });
 
-    return {
-      accessToken,
-      refreshToken,
-      user: {
-        id: user.id,
-        tenantId: user.tenantId,
-        email: user.email,
-        fullName: user.fullName,
-        roles,
-        siteIds,
-      },
-    };
+    return session;
   });
 
   app.post("/auth/refresh", async (request) => {
@@ -168,28 +117,8 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       throw new AppError("UNAUTHORIZED", "Kullanıcı aktif değil.", 401);
     }
 
-    const { roles, siteIds } = await loadUserRoles(user.id, user.tenantId);
-    const accessToken = await app.jwt.sign(
-      {
-        sub: user.id,
-        tenantId: user.tenantId,
-        email: user.email,
-        fullName: user.fullName,
-        roles,
-        siteIds,
-      },
-      { expiresIn: env.JWT_ACCESS_TTL },
-    );
-
-    const nextRefresh = newRefreshToken();
-    await db.insert(refreshTokens).values({
-      tenantId: user.tenantId,
-      userId: user.id,
-      tokenHash: hashToken(nextRefresh),
-      expiresAt: new Date(Date.now() + parseTtlToMs(env.JWT_REFRESH_TTL)),
-    });
-
-    return { accessToken, refreshToken: nextRefresh };
+    const { accessToken, refreshToken } = await issueSession(app, user);
+    return { accessToken, refreshToken };
   });
 
   app.post("/auth/logout", { preHandler: [authenticate] }, async (request) => {

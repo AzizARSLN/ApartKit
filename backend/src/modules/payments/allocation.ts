@@ -12,9 +12,10 @@ export type AllocationPlanLine = {
   amount: string;
 };
 
+/** Dairenin alacak (eksi) kayıtları ödeme almaz, olduğu gibi kalır. */
 export function planOldestFirst(openCharges: OpenCharge[], paymentAmount: string): AllocationPlanLine[] {
   const amount = money(paymentAmount);
-  const sorted = [...openCharges].sort((a, b) => {
+  const sorted = openCharges.filter((c) => !c.openAmount.startsWith("-")).sort((a, b) => {
     const da = a.dueDate.getTime() - b.dueDate.getTime();
     if (da !== 0) return da;
     return a.id - b.id;

@@ -25,7 +25,8 @@ export type RotationPreviousAssignment = {
 };
 
 export type RotationRequest = {
-  id: number;
+  /** Talep vermeden sıraya giren daire için null. */
+  id: number | null;
   unitId: number;
   vehicleType: string;
   plate: string;
@@ -136,8 +137,10 @@ export function computeParkingRotation(params: {
   previousAssignments: RotationPreviousAssignment[];
   requests: RotationRequest[];
   pinned?: RotationPinned[];
+  /** Açıktaki daireler talep vermeden de kapalı sırasına girer. */
+  includeOpenHolders?: boolean;
 }): RotationPlanResult {
-  const { startUnitNo, spots, units, previousAssignments, requests, pinned = [] } = params;
+  const { startUnitNo, spots, units, previousAssignments, requests, pinned = [], includeOpenHolders = false } = params;
   const unitMap = new Map(units.map((u) => [u.id, u]));
   const unitNoOf = (id: number) => unitMap.get(id)?.unitNo ?? String(id);
   const byRotation = (a: { unitId: number }, b: { unitId: number }) =>
@@ -168,7 +171,7 @@ export function computeParkingRotation(params: {
   const waitlist: WaitlistedRequest[] = [];
   const assignedUnitIds = new Set(pinned.map((p) => p.unitId));
 
-  // Daire başına tek önceki yer (kapalı öncelikli)
+  // Dairenin asıl yeri tektir (kapalı öncelikli); kalanları ek araç yeridir
   const prevByUnit = new Map<number, RotationPreviousAssignment>();
   for (const prev of previousAssignments) {
     const existing = prevByUnit.get(prev.unitId);
@@ -177,18 +180,42 @@ export function computeParkingRotation(params: {
     }
   }
 
+  const extraPrev = previousAssignments.filter((p) => prevByUnit.get(p.unitId) !== p);
+  /** Ek araç yerleri en sona kadar sahibine saklanır, gerekirse başkasına verilir. */
+  const extraHolder = new Map(extraPrev.map((p) => [p.spotId, p.unitId]));
+
   // Engelli önceliği, ardından rotasyon sırası, aynı dairede en eski talep
   const sortedRequests = [...requests].sort((a, b) => {
     if (a.priority !== b.priority) return a.priority === "DISABLED" ? -1 : 1;
     return byRotation(a, b) || a.requestDate.localeCompare(b.requestDate);
   });
 
-  // Dağıtım daire başına bir yer verir; dairenin ilk talebi esas alınır.
+  // Önce her daireye bir yer verilir; dairenin ilk talebi esas alınır.
   const reqByUnit = new Map<number, RotationRequest>();
   for (const req of sortedRequests) {
     if (!reqByUnit.has(req.unitId)) reqByUnit.set(req.unitId, req);
   }
-  const mainRequests = [...reqByUnit.values()];
+  const unitsWithRequest = new Set(reqByUnit.keys());
+  if (includeOpenHolders) {
+    for (const prev of prevByUnit.values()) {
+      if (prev.area !== "OPEN" || reqByUnit.has(prev.unitId)) continue;
+      reqByUnit.set(prev.unitId, {
+        id: null,
+        unitId: prev.unitId,
+        vehicleType: prev.vehicleType,
+        plate: prev.plate ?? "",
+        vehicleModel: prev.vehicleModel,
+        currentArea: "OPEN",
+        requestedArea: "COVERED",
+        requestDate: "",
+        priority: "NORMAL",
+      });
+    }
+  }
+  const mainRequests = [...reqByUnit.values()].sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority === "DISABLED" ? -1 : 1;
+    return byRotation(a, b);
+  });
 
   /** Önceki yılın sahibi hâlâ yerleşmemişse o yer "tutulu" sayılır. */
   const holderOf = (spotId: number): RotationPreviousAssignment | undefined =>
@@ -197,10 +224,11 @@ export function computeParkingRotation(params: {
   const take = (
     area: ParkingArea,
     who: { unitId: number; vehicleType: string; priority: "NORMAL" | "DISABLED" },
-    options: { own?: number | null; allowHeld: boolean },
+    options: { own?: number | null; prefer?: number | null; allowHeld: boolean },
   ): RotationSpot | null => {
     const pool = free[area];
-    const own = options.own ? pool.get(options.own) : undefined;
+    const ownExtra = extraPrev.find((p) => p.unitId === who.unitId && pool.has(p.spotId))?.spotId;
+    const own = pool.get(options.own ?? -1) ?? pool.get(ownExtra ?? -1);
     if (own) {
       pool.delete(own.id);
       return own;
@@ -215,7 +243,12 @@ export function computeParkingRotation(params: {
       const holder = holderOf(s.id);
       return holder !== undefined && holder.unitId !== who.unitId;
     };
-    const pick = ordered.find((s) => !isHeld(s)) ?? (options.allowHeld ? ordered[0] : undefined);
+    const notHeld = ordered.filter((s) => !isHeld(s));
+    const pick =
+      notHeld.find((s) => s.id === options.prefer) ??
+      notHeld.find((s) => !extraHolder.has(s.id)) ??
+      notHeld[0] ??
+      (options.allowHeld ? ordered[0] : undefined);
     if (!pick) return null;
     pool.delete(pick.id);
     return pick;
@@ -238,7 +271,7 @@ export function computeParkingRotation(params: {
       unitNo: unitNoOf(p.unitId),
       requestId: p.request?.id ?? null,
       vehicleType: p.request?.vehicleType ?? p.prev?.vehicleType ?? "AUTOMOBILE",
-      plate: p.request?.plate ?? p.prev?.plate ?? null,
+      plate: p.request?.plate || p.prev?.plate || null,
       vehicleModel: p.request?.vehicleModel ?? p.prev?.vehicleModel ?? null,
       previousArea: p.prev?.area ?? p.request?.currentArea ?? "NONE",
       rotationAction: p.action,
@@ -257,7 +290,7 @@ export function computeParkingRotation(params: {
       unitId,
       unitNo: unitNoOf(unitId),
       requestedArea,
-      plate: request?.plate ?? prevByUnit.get(unitId)?.plate ?? "",
+      plate: request?.plate || prevByUnit.get(unitId)?.plate || "",
       reason,
     });
   };
@@ -293,7 +326,7 @@ export function computeParkingRotation(params: {
   }
 
   // 2) Önceki yıl kapalıda olanlar: açık isteyenler çıkar, yeri kalmayanlar açığa geçer
-  const toMoveOut: Array<{ prev: RotationPreviousAssignment; reason: string }> = [];
+  const toMoveOut: Array<{ prev: RotationPreviousAssignment; reason: string; swapSpotId?: number }> = [];
   let holders: RotationPreviousAssignment[] = [];
   for (const prev of [...prevByUnit.values()].filter((p) => p.area === "COVERED").sort(byRotation)) {
     if (assignedUnitIds.has(prev.unitId)) continue;
@@ -341,7 +374,10 @@ export function computeParkingRotation(params: {
         leaving.add(out.unitId);
         toMoveOut.push({
           prev: out,
-          reason: `Yıllık rotasyon (${startUnitNo} nolu daireden başlayan sıra)`,
+          reason: prev?.area === "OPEN"
+            ? `Yıllık rotasyon, Daire ${unitNoOf(req.unitId)} ile değişti`
+            : `Yıllık rotasyon (${startUnitNo} nolu daireden başlayan sıra)`,
+          swapSpotId: prev?.area === "OPEN" ? prev.spotId : undefined,
         });
         spot = free.COVERED.get(out.spotId);
       }
@@ -399,9 +435,9 @@ export function computeParkingRotation(params: {
   }
 
   // 6) Kapalıdan çıkanlar açığa
-  for (const { prev, reason } of toMoveOut) {
+  for (const { prev, reason, swapSpotId } of toMoveOut) {
     const req = reqByUnit.get(prev.unitId) ?? null;
-    const spot = take("OPEN", profile(prev.unitId), { allowHeld: false });
+    const spot = take("OPEN", profile(prev.unitId), { prefer: swapSpotId, allowHeld: false });
     if (spot) {
       assign({ spot, unitId: prev.unitId, request: req, prev, action: "MOVED_OUT", note: reason });
       if (req?.requestedArea === "COVERED") {
@@ -453,13 +489,70 @@ export function computeParkingRotation(params: {
     }
   }
 
-  // 8) Aynı dairenin diğer araçları kaybolmasın: yedekte görünür, yer elle verilebilir
+  // 8) Ek araçlar: herkes bir yer aldıktan sonra artan yerlere sırayla yerleşir
   const usedRequestIds = new Set(
     [...assignments, ...waitlist].flatMap((x) => (x.requestId ? [x.requestId] : [])),
   );
   for (const req of sortedRequests) {
-    if (usedRequestIds.has(req.id)) continue;
-    putOnWaitlist(req.unitId, req, req.requestedArea, "Dairenin ek aracı; dağıtım daire başına bir yer verir");
+    if (req.id === null || usedRequestIds.has(req.id)) continue;
+    const spot =
+      take(req.requestedArea, req, { allowHeld: false }) ??
+      (req.requestedArea === "COVERED" ? take("OPEN", req, { allowHeld: false }) : null);
+    if (spot) {
+      const own = extraPrev.find((p) => p.spotId === spot.id && p.unitId === req.unitId);
+      assign({
+        spot,
+        unitId: req.unitId,
+        request: req,
+        prev: own,
+        action: own ? "KEPT" : "NEW",
+        note: "Dairenin ek aracı",
+      });
+    } else {
+      putOnWaitlist(req.unitId, req, req.requestedArea, "Dairenin ek aracı için yer kalmadı");
+    }
+  }
+  const countOf = (unitId: number) => assignments.filter((a) => a.unitId === unitId).length;
+  const previousCount = new Map<number, number>();
+  for (const p of previousAssignments) previousCount.set(p.unitId, (previousCount.get(p.unitId) ?? 0) + 1);
+  for (const extra of [...extraPrev].sort(byRotation)) {
+    // Asıl aracı yer bulamayan dairenin ek aracı öne geçmez; talep veren dairede talepler esastır.
+    if (!assignedUnitIds.has(extra.unitId) || countOf(extra.unitId) >= previousCount.get(extra.unitId)!) continue;
+    if (unitsWithRequest.has(extra.unitId)) {
+      waitlist.push({
+        requestId: null,
+        unitId: extra.unitId,
+        unitNo: unitNoOf(extra.unitId),
+        requestedArea: extra.area,
+        plate: extra.plate ?? "",
+        reason: "Geçen yılki ek yeri için bu yıl talep yok",
+      });
+      continue;
+    }
+    const who = { unitId: extra.unitId, vehicleType: extra.vehicleType, priority: "NORMAL" as const };
+    const spot = take(extra.area, who, { own: extra.spotId, allowHeld: false }) ?? take("OPEN", who, { allowHeld: false });
+    if (spot) {
+      assign({
+        spot,
+        unitId: extra.unitId,
+        request: null,
+        prev: extra,
+        action: spot.zoneType === extra.area ? "KEPT" : "MOVED_OUT",
+        note:
+          spot.id === extra.spotId || spot.zoneType !== extra.area
+            ? "Dairenin ek aracı"
+            : "Dairenin ek aracı, yer numarası değişti",
+      });
+    } else {
+      waitlist.push({
+        requestId: null,
+        unitId: extra.unitId,
+        unitNo: unitNoOf(extra.unitId),
+        requestedArea: extra.area,
+        plate: extra.plate ?? "",
+        reason: "Dairenin ek aracı için yer kalmadı",
+      });
+    }
   }
 
   assignments.sort((a, b) => {

@@ -24,7 +24,7 @@ type Executor = typeof db | DbTransaction;
 const ZoneTypeSchema = z.enum(["COVERED", "OPEN"]);
 const SpotTypeSchema = z.enum(["STANDARD", "DISABLED", "EV", "MOTORCYCLE"]);
 const SpotStatusSchema = z.enum(["ACTIVE", "MAINTENANCE", "RESERVED"]);
-const VehicleTypeSchema = z.enum(["AUTOMOBILE", "SUV", "MOTORCYCLE", "ELECTRIC", "VAN"]);
+export const VehicleTypeSchema = z.enum(["AUTOMOBILE", "SUV", "MOTORCYCLE", "ELECTRIC", "VAN"]);
 const CurrentAreaSchema = z.enum(["COVERED", "OPEN", "NONE"]);
 const PrioritySchema = z.enum(["NORMAL", "DISABLED"]);
 const RequestStatusSchema = z.enum(["PENDING", "APPROVED", "WAITLIST", "REJECTED", "CANCELLED"]);
@@ -44,14 +44,14 @@ function spotNoTaken(spotNo: string): AppError {
 }
 
 /** Aynı sitenin otopark yazmalarını sıraya sokar. */
-async function lockSiteParking(tx: DbTransaction, siteId: number): Promise<void> {
+export async function lockSiteParking(tx: DbTransaction, siteId: number): Promise<void> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('parking'), ${siteId}::int)`);
 }
 
 /** Boşluk ve yazım farkı aynı plakayı iki kayıt yapmasın. */
 const plateKey = (plate: string) => plate.replace(/\s+/g, "").toUpperCase();
 
-async function assertPlateFree(
+export async function assertPlateFree(
   executor: Executor,
   input: { tenantId: number; siteId: number; termYear: number; plate: string; exceptRequestId?: number },
 ): Promise<void> {
@@ -138,7 +138,7 @@ async function resolveSiteId(tenantId: number, siteId?: number): Promise<number>
   return site.id;
 }
 
-function normalizePlate(plate: string): string {
+export function normalizePlate(plate: string): string {
   return plate.trim().replace(/\s+/g, " ").toUpperCase();
 }
 
@@ -926,8 +926,9 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
     siteId: number;
     termYear: number;
     startUnitNo: string;
+    includeOpenHolders: boolean;
   }) {
-    const { tenantId, siteId, termYear, startUnitNo } = params;
+    const { tenantId, siteId, termYear, startUnitNo, includeOpenHolders } = params;
 
     const spotRows = await executor
       .select({
@@ -967,7 +968,8 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           eq(parkingAssignments.termYear, termYear - 1),
           eq(parkingAssignments.status, "ACTIVE"),
         ),
-      );
+      )
+      .orderBy(asc(parkingSpots.sortOrder), asc(parkingSpots.spotNo));
     const pinnedRows = await executor
       .select({
         spotId: parkingAssignments.spotId,
@@ -1016,6 +1018,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
 
     return computeParkingRotation({
       startUnitNo,
+      includeOpenHolders,
       spots: activeSpots,
       units: unitRows,
       previousAssignments: prevRows.map((p) => ({
@@ -1052,6 +1055,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           siteId: z.coerce.number().int().positive().optional(),
           termYear: z.coerce.number().int().min(2000).max(2100),
           startUnitNo: z.string().trim().min(1).max(32),
+          includeOpenHolders: z.boolean().default(false),
         })
         .parse(request.body);
       const siteId = await resolveSiteId(tenantId, request.activeSiteId ?? body.siteId);
@@ -1060,6 +1064,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
         siteId,
         termYear: body.termYear,
         startUnitNo: body.startUnitNo,
+        includeOpenHolders: body.includeOpenHolders,
       });
       return { siteId, termYear: body.termYear, ...result };
     },
@@ -1076,6 +1081,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           siteId: z.coerce.number().int().positive().optional(),
           termYear: z.coerce.number().int().min(2000).max(2100),
           startUnitNo: z.string().trim().min(1).max(32),
+          includeOpenHolders: z.boolean().default(false),
           title: z.string().trim().min(2).max(200).optional(),
           decisionNo: z.string().trim().max(32).optional(),
           decisionDate: DateInputSchema.optional(),
@@ -1111,6 +1117,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           siteId,
           termYear: body.termYear,
           startUnitNo: body.startUnitNo,
+          includeOpenHolders: body.includeOpenHolders,
         });
 
         const title = body.title ?? `${body.termYear} Yılı Otopark Rotasyon Planı`;
@@ -1215,7 +1222,12 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
         action: body.finalize ? "PARKING_ROTATION_FINALIZE" : "PARKING_ROTATION_APPLY",
         entityType: "parking_rotation_plan",
         entityId: plan.id,
-        newData: { termYear: body.termYear, startUnitNo: body.startUnitNo, summary: preview.summary },
+        newData: {
+          termYear: body.termYear,
+          startUnitNo: body.startUnitNo,
+          includeOpenHolders: body.includeOpenHolders,
+          summary: preview.summary,
+        },
         ipAddress: request.ip,
         userAgent: request.headers["user-agent"] ?? null,
       });

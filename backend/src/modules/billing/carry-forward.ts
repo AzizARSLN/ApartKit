@@ -2,7 +2,7 @@ import { eq, sql } from "drizzle-orm";
 import type { DbTransaction } from "../../db/client.js";
 import { charges } from "../../db/schema/index.js";
 import { AppError } from "../../shared/errors/app-error.js";
-import { Money, money, moneyToString } from "../../shared/utils/money.js";
+import { Money, money, moneyToString, signedMoney } from "../../shared/utils/money.js";
 import { nextChargeStatus } from "../payments/allocation.js";
 
 /**
@@ -21,12 +21,14 @@ export const POSTED_PAID_JOIN = `
 /**
  * Sonraki döneme devredilen tutar = tutar − açık − tahsil edilen.
  * Ödeme dağıtımı olmayan eski "PAID" kayıtlar devir değil, ödenmiş sayılır.
+ * Alacak (eksi) kayıtların devri de eksidir.
  */
 export const CARRIED_AMOUNT = `
-  GREATEST(
-    CASE WHEN c.status = 'PAID' AND al.paid = 0 THEN 0 ELSE c.amount - c.open_amount - al.paid END,
-    0
-  )
+  CASE
+    WHEN c.status = 'PAID' AND al.paid = 0 THEN 0
+    WHEN c.amount < 0 THEN LEAST(c.amount - c.open_amount - al.paid, 0)
+    ELSE GREATEST(c.amount - c.open_amount - al.paid, 0)
+  END
 `;
 
 export type RestorableCharge = { id: number; amount: string; openAmount: string; carried: string };
@@ -37,12 +39,24 @@ export function planCarryRestore(
   source: RestorableCharge[],
   amount: string,
 ): { lines: RestoreLine[]; unrestored: string } {
-  let remaining = money(amount);
+  let remaining = signedMoney(amount);
   const lines: RestoreLine[] = [];
+  // Devir net tutardır: önce alacaklar geri açılır, borçlar kalanla karşılanır.
   for (const charge of source) {
-    if (remaining.isZero()) break;
-    const apply = Money.min(remaining, money(charge.carried));
-    if (apply.isZero()) continue;
+    const carried = signedMoney(charge.carried);
+    if (!carried.isNegative()) continue;
+    lines.push({
+      chargeId: charge.id,
+      openAmount: moneyToString(signedMoney(charge.openAmount).plus(carried)),
+      status: "OPEN",
+    });
+    remaining = remaining.minus(carried);
+  }
+  for (const charge of source) {
+    if (remaining.lte(Money.zero())) break;
+    const carried = signedMoney(charge.carried);
+    if (carried.lte(Money.zero())) continue;
+    const apply = Money.min(remaining, carried);
     const nextOpen = money(charge.openAmount).plus(apply);
     lines.push({
       chargeId: charge.id,
@@ -126,7 +140,7 @@ export function assertCancellable(rows: PeriodChargeState[], what: "Dönem" | "D
       409,
     );
   }
-  if (rows.some((r) => !money(r.carried).isZero())) {
+  if (rows.some((r) => !signedMoney(r.carried).isZero())) {
     throw new AppError(
       "HAS_CARRY_FORWARD",
       `${what} borcu sonraki döneme devredilmiş. Önce sonraki dönemden çıkarın.`,
@@ -162,7 +176,7 @@ export async function restoreCarriedDebt(
         })
         .where(eq(charges.id, line.chargeId));
     }
-    unrestored = unrestored.plus(money(plan.unrestored));
+    unrestored = unrestored.plus(signedMoney(plan.unrestored));
   }
   return moneyToString(unrestored);
 }

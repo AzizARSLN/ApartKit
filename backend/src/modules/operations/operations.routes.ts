@@ -40,6 +40,8 @@ const PatchTicketSchema = z.object({
 
 const CommentSchema = z.object({
   body: z.string().min(1).max(5000),
+  /** Talebi açan sakin de görsün mü */
+  isPublic: z.boolean().default(false),
 });
 
 const AnnouncementSchema = z.object({
@@ -110,9 +112,13 @@ export async function operationsRoutes(app: FastifyInstance): Promise<void> {
           priority: tickets.priority,
           assignedEmployeeId: tickets.assignedEmployeeId,
           createdAt: tickets.createdAt,
+          /** Sakin uygulamadan açtıysa yazılan yanıtı görebilir */
+          fromResident: sql<boolean>`${users.personId} IS NOT NULL`,
+          createdByName: users.fullName,
         })
         .from(tickets)
         .leftJoin(units, eq(units.id, tickets.unitId))
+        .leftJoin(users, eq(users.id, tickets.createdByUserId))
         .where(and(...filters))
         .orderBy(desc(tickets.createdAt));
     },
@@ -225,6 +231,7 @@ export async function operationsRoutes(app: FastifyInstance): Promise<void> {
         .select({
           id: ticketComments.id,
           body: ticketComments.body,
+          isPublic: ticketComments.isPublic,
           createdAt: ticketComments.createdAt,
           authorName: users.fullName,
         })
@@ -256,6 +263,7 @@ export async function operationsRoutes(app: FastifyInstance): Promise<void> {
         .values({
           ticketId: id,
           body: body.body,
+          isPublic: body.isPublic,
           createdBy: request.authUser.id,
         })
         .returning();

@@ -3,6 +3,7 @@ import { type FormEvent, useEffect, useMemo, useState } from "react";
 import { ListDetailLayout, ListItemButton } from "../components/ListDetailLayout";
 import { api, formatMoney } from "../lib/api";
 import { printHtmlDocument } from "../lib/printHtml";
+import { AppAccess } from "./residents/AppAccess";
 import { chargeStatusLabel } from "../lib/statusLabels";
 
 type ResidentRow = {
@@ -572,6 +573,7 @@ export function ResidentsPage() {
         ) : null}
       </section>
     ) : draft ? (
+      <div className="space-y-4">
       <section className="surface p-5 space-y-4 rise">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
@@ -677,6 +679,8 @@ export function ResidentsPage() {
           {updateMutation.isPending ? "Güncelleniyor…" : "Güncelle"}
         </button>
       </section>
+      <AppAccess key={draft.id} personId={draft.id} name={draft.firstName} />
+      </div>
     ) : (
       <section className="surface p-8 rise">
         <p className="muted">Soldan bir sakin seçin veya yeni sakin ekleyin.</p>

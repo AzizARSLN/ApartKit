@@ -1,7 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 import { ListDetailLayout, ListItemButton } from "../components/ListDetailLayout";
+import { formatDateTr } from "../components/ui";
 import { api, apiUpload, formatMoney } from "../lib/api";
+import { MONEY_HINT, parseMoney, toMoneyField } from "../lib/money";
+import { useUnits } from "../lib/units";
+import { IncomeReview, type IncomeTx } from "./bank/IncomeReview";
 import { bankMatchStatusLabel } from "../lib/statusLabels";
 
 type Kurum = { id: number; name: string; siteId: number | null };
@@ -23,16 +27,8 @@ type BankPeriodSummary = {
   usedCount?: number;
   canDelete?: boolean;
 };
-type BankTx = {
-  id: number;
-  transactionDate: string;
-  senderName: string | null;
-  description: string | null;
-  amount: string;
+type BankTx = IncomeTx & {
   direction: string;
-  matchStatus: string;
-  matchScore: number | null;
-  matchedUnitId: number | null;
   matchedExpenseId: number | null;
   suggestedCategoryCode: string | null;
   operationType: string | null;
@@ -71,14 +67,6 @@ function formatPeriodLabel(period: string): string {
   return monthName ? `${monthName} ${y}` : period;
 }
 
-function toMoneyInput(value: string): string {
-  const normalized = value.trim().replace(",", ".");
-  if (!normalized) return "0.00";
-  const n = Number(normalized);
-  if (!Number.isFinite(n) || n < 0) return "0.00";
-  return n.toFixed(2);
-}
-
 function currentPeriod(): string {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
@@ -103,7 +91,6 @@ export function BankPage() {
   const [balanceAmount, setBalanceAmount] = useState("");
   const [balanceNote, setBalanceNote] = useState("");
   const [flowTab, setFlowTab] = useState<"income" | "expense">("income");
-  const [filter, setFilter] = useState("");
   const [gridSearch, setGridSearch] = useState("");
   const [selected, setSelected] = useState<number[]>([]);
   const [expenseCategoryId, setExpenseCategoryId] = useState<number | "">("");
@@ -119,19 +106,14 @@ export function BankPage() {
     incomeCount?: number;
     expenseCount?: number;
     suggestedClosingBalance?: string | null;
+    outsidePeriodCount?: number;
   } | null>(null);
-  const [bulkPreview, setBulkPreview] = useState<{
-    totalSelected: number;
-    okCount: number;
-    problemCount: number;
-    totalAmount: string;
-  } | null>(null);
-
   const kurumQuery = useQuery({
     queryKey: ["kurum-me"],
     queryFn: () => api<Kurum>("/kurum/me"),
   });
   const siteId = kurumQuery.data?.siteId ?? undefined;
+  const unitsQuery = useUnits(siteId);
 
   const accountsQuery = useQuery({
     queryKey: ["bank-accounts", siteId],
@@ -189,23 +171,28 @@ export function BankPage() {
 
   useEffect(() => {
     if (mode === "detail" && selectedPeriodSummary) {
-      setBalanceAmount(selectedPeriodSummary.balanceAmount ?? "");
+      setBalanceAmount(selectedPeriodSummary.balanceAmount ? toMoneyField(selectedPeriodSummary.balanceAmount) : "");
       setBalanceNote(selectedPeriodSummary.balanceNote ?? "");
     }
   }, [mode, selectedPeriodSummary?.period, selectedPeriodSummary?.balanceAmount, selectedPeriodSummary?.balanceNote]);
 
   const txQuery = useQuery({
-    queryKey: ["bank-tx", siteId, selectedAccountId, detailPeriod, filter],
+    queryKey: ["bank-tx", siteId, selectedAccountId, detailPeriod],
     enabled: !!siteId && !!selectedAccountId && mode === "detail" && !!detailPeriod,
-    queryFn: () => {
-      const params = new URLSearchParams({
-        siteId: String(siteId),
-        bankAccountId: String(selectedAccountId),
-        period: String(detailPeriod),
-        pageSize: "200",
-      });
-      if (filter) params.set("matchStatus", filter);
-      return api<{ items: BankTx[]; total: number }>(`/banking/transactions?${params}`);
+    queryFn: async () => {
+      const all: BankTx[] = [];
+      for (let page = 1; ; page += 1) {
+        const params = new URLSearchParams({
+          siteId: String(siteId),
+          bankAccountId: String(selectedAccountId),
+          period: String(detailPeriod),
+          pageSize: "200",
+          page: String(page),
+        });
+        const res = await api<{ items: BankTx[]; totalPages: number }>(`/banking/transactions?${params}`);
+        all.push(...res.items);
+        if (page >= res.totalPages) return { items: all };
+      }
     },
   });
 
@@ -241,12 +228,14 @@ export function BankPage() {
   const saveBalance = useMutation({
     mutationFn: () => {
       if (!siteId || !selectedAccountId || !detailPeriod) throw new Error("Dönem seçili değil");
+      const amount = parseMoney(balanceAmount);
+      if (!amount) throw new Error(MONEY_HINT);
       return api(`/bank-accounts/${selectedAccountId}/period-balances`, {
         method: "PUT",
         body: JSON.stringify({
           siteId,
           period: detailPeriod,
-          balanceAmount: toMoneyInput(balanceAmount),
+          balanceAmount: amount,
           note: balanceNote.trim() || null,
         }),
       });
@@ -278,13 +267,13 @@ export function BankPage() {
     },
     onSuccess: async (res) => {
       setMessage(
-        `${formatPeriodLabel(detailPeriod!)}: ${res.inserted} yeni · gelir/gider ayrıldı.`,
+        `${res.inserted} hareket yüklendi${res.skippedDuplicates ? `, ${res.skippedDuplicates} tanesi önceden vardı` : ""}. Gelen ödemeler dairelerle eşleştirildi.`,
       );
       setPreview(null);
       setFile(null);
       setError(null);
       if (res.suggestedClosingBalance) {
-        setBalanceAmount(res.suggestedClosingBalance);
+        setBalanceAmount(toMoneyField(res.suggestedClosingBalance));
       }
       await qc.invalidateQueries({ queryKey: ["bank-tx"] });
       await qc.invalidateQueries({ queryKey: ["bank-periods"] });
@@ -303,33 +292,10 @@ export function BankPage() {
         }),
       }),
     onSuccess: async () => {
-      setMessage("Eşleştirme motoru bu dönem için yeniden çalıştırıldı.");
+      setMessage("Bekleyen ödemeler yeniden eşleştirildi. Sizin seçtiğiniz daireler değişmedi.");
       await qc.invalidateQueries({ queryKey: ["bank-tx"] });
       await qc.invalidateQueries({ queryKey: ["bank-periods"] });
     },
-  });
-
-  const bulkCollect = useMutation({
-    mutationFn: async () => {
-      const key = crypto.randomUUID();
-      return api<{
-        results: Array<{ transactionId: number; status: string; reason?: string }>;
-      }>("/banking/bulk-collect", {
-        method: "POST",
-        headers: { "Idempotency-Key": key },
-        body: JSON.stringify({ transactionIds: selected, strategy: "OLDEST_FIRST" }),
-      });
-    },
-    onSuccess: async (res) => {
-      const ok = res.results.filter((r) => r.status === "SUCCESS").length;
-      const fail = res.results.filter((r) => r.status !== "SUCCESS").length;
-      setMessage(`Toplu tahsilat: ${ok} başarılı, ${fail} atlandı/hata.`);
-      setSelected([]);
-      setBulkPreview(null);
-      await qc.invalidateQueries({ queryKey: ["bank-tx"] });
-      await qc.invalidateQueries({ queryKey: ["bank-periods"] });
-    },
-    onError: (err) => setError(err instanceof Error ? err.message : "Toplu tahsilat hatası"),
   });
 
   const saveExpensesMutation = useMutation({
@@ -416,15 +382,8 @@ export function BankPage() {
     const q = gridSearch.trim().toLocaleLowerCase("tr-TR");
     if (!q) return byFlow;
     return byFlow.filter((t) => {
-      const dateLabel = new Date(t.transactionDate).toLocaleString("tr-TR", {
-        day: "2-digit",
-        month: "2-digit",
-        year: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-      });
       const haystack = [
-        dateLabel,
+        formatDateTr(t.transactionDate),
         t.operationType,
         t.description,
         t.senderName,
@@ -432,9 +391,6 @@ export function BankPage() {
         t.channel,
         t.amount,
         t.runningBalance,
-        t.matchStatus,
-        t.matchScore != null ? String(t.matchScore) : null,
-        t.matchedUnitId != null ? String(t.matchedUnitId) : null,
         t.suggestedCategoryCode,
       ]
         .filter(Boolean)
@@ -443,15 +399,6 @@ export function BankPage() {
       return haystack.includes(q);
     });
   }, [items, flowTab, gridSearch]);
-  const selectableIncome = useMemo(
-    () =>
-      visibleItems.filter(
-        (t) =>
-          t.matchStatus === "SUGGESTED" ||
-          (t.matchStatus === "REVIEW_REQUIRED" && t.matchedUnitId),
-      ),
-    [visibleItems],
-  );
   const selectableExpenses = useMemo(
     () => visibleItems.filter((t) => t.matchStatus !== "EXPENSE" && !t.matchedExpenseId),
     [visibleItems],
@@ -463,10 +410,8 @@ export function BankPage() {
     setMessage(null);
     setError(null);
     setSelected([]);
-    setBulkPreview(null);
     setPreview(null);
     setFile(null);
-    setFilter("");
     setGridSearch("");
     setFlowTab("income");
     setRowCategories({});
@@ -538,29 +483,12 @@ export function BankPage() {
         totalRows: number;
         duplicateCount: number;
         newCount: number;
+        outsidePeriodCount: number;
       }>("/banking/import/preview", form);
       setPreview(res);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Önizleme hatası");
-    }
-  }
-
-  async function runBulkPreview() {
-    try {
-      const res = await api<{
-        totalSelected: number;
-        okCount: number;
-        problemCount: number;
-        totalAmount: string;
-      }>("/banking/bulk-collect/preview", {
-        method: "POST",
-        body: JSON.stringify({ transactionIds: selected }),
-      });
-      setBulkPreview(res);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Toplu önizleme hatası");
     }
   }
 
@@ -875,8 +803,8 @@ export function BankPage() {
                   <div>
                     <h2 className="text-xl font-semibold">Hesap hareketleri</h2>
                     <p className="muted text-sm mt-1">
-                      Denizbank Excel formatı (Tarih / Açıklama / Tutar). Gelir ve gider ayrı
-                      işlenir.
+                      Bankadan indirdiğiniz Excel'i yükleyin. Ödemeler dairelerle eşleşir, siz onaylayınca
+                      borçtan düşer.
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
@@ -888,14 +816,6 @@ export function BankPage() {
                           onClick={() => reconcileMutation.mutate()}
                         >
                           Yeniden eşleştir
-                        </button>
-                        <button
-                          className="btn btn-sm"
-                          type="button"
-                          disabled={selected.length === 0}
-                          onClick={() => void runBulkPreview()}
-                        >
-                          {selected.length || 0} tahsilatı önizle
                         </button>
                       </>
                     ) : (
@@ -948,6 +868,7 @@ export function BankPage() {
                     {preview.incomeCount != null
                       ? ` · Gelir ${preview.incomeCount} · Gider ${preview.expenseCount}`
                       : null}
+                    {preview.outsidePeriodCount ? `, ${preview.outsidePeriodCount} hareket başka aya ait` : null}
                     {preview.suggestedClosingBalance
                       ? ` · Ekstre bakiyesi ${formatMoney(preview.suggestedClosingBalance)}`
                       : null}
@@ -961,7 +882,6 @@ export function BankPage() {
                     onClick={() => {
                       setFlowTab("income");
                       setSelected([]);
-                      setFilter("");
                       setGridSearch("");
                     }}
                   >
@@ -973,7 +893,6 @@ export function BankPage() {
                     onClick={() => {
                       setFlowTab("expense");
                       setSelected([]);
-                      setFilter("");
                       setGridSearch("");
                     }}
                   >
@@ -981,34 +900,7 @@ export function BankPage() {
                   </button>
                 </div>
 
-                {flowTab === "income" ? (
-                  <div className="flex flex-wrap gap-2">
-                    {[
-                      ["", "Tümü"],
-                      ["SUGGESTED", "Önerilen"],
-                      ["REVIEW_REQUIRED", "Kontrol"],
-                      ["UNMATCHED", "Eşleşmeyen"],
-                      ["MATCHED", "Tahsil"],
-                      ["IGNORED", "Yoksayılan"],
-                    ].map(([value, label]) => (
-                      <button
-                        key={value || "all"}
-                        type="button"
-                        className={`btn btn-sm ${filter === value ? "" : "btn-ghost"}`}
-                        onClick={() => setFilter(value)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                    <button
-                      className="btn btn-ghost btn-sm"
-                      type="button"
-                      onClick={() => setSelected(selectableIncome.map((t) => t.id))}
-                    >
-                      Önerilenleri seç ({selectableIncome.length})
-                    </button>
-                  </div>
-                ) : (
+                {flowTab === "income" ? null : (
                   <div className="flex flex-wrap gap-2 items-end">
                     <label className="text-sm space-y-1 min-w-[200px]">
                       <span className="muted">Varsayılan kategori</span>
@@ -1037,30 +929,8 @@ export function BankPage() {
                 )}
               </section>
 
-              {bulkPreview && flowTab === "income" ? (
-                <section className="surface-solid p-5 rise border border-[var(--warm)]">
-                  <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
-                    <div>
-                      <h2 className="text-xl">Toplu tahsilat önizleme</h2>
-                      <p className="muted text-sm mt-1">
-                        {bulkPreview.okCount} uygun / {bulkPreview.problemCount} problemli ·{" "}
-                        {formatMoney(bulkPreview.totalAmount)}
-                      </p>
-                    </div>
-                    <button
-                      className="btn btn-warm"
-                      type="button"
-                      disabled={bulkCollect.isPending}
-                      onClick={() => bulkCollect.mutate()}
-                    >
-                      Onayla ve tahsil et
-                    </button>
-                  </div>
-                </section>
-              ) : null}
-
-              <section className="table-wrap rise">
-                <div className="flex flex-wrap items-center gap-2 p-3 border-b border-[var(--border)]">
+              <section className="surface p-5 space-y-4 rise">
+                <div className="flex flex-wrap items-center gap-2">
                   <label className="flex-1 min-w-[220px]">
                     <span className="sr-only">Hareketlerde ara</span>
                     <input
@@ -1088,6 +958,18 @@ export function BankPage() {
                   ) : null}
                 </div>
                 {txQuery.isLoading ? <div className="p-6 skeleton h-24" /> : null}
+                {flowTab === "income" ? (
+                  txQuery.isLoading ? null : (
+                    <IncomeReview
+                      key={`${selectedAccountId}-${detailPeriod}`}
+                      items={items.filter((t) => t.direction === "IN")}
+                      units={unitsQuery.data ?? []}
+                      search={gridSearch}
+                      onNotice={setMessage}
+                    />
+                  )
+                ) : (
+                <div className="table-wrap">
                 <table className="data">
                   <thead>
                     <tr>
@@ -1099,14 +981,7 @@ export function BankPage() {
                       <th className="hide-mobile">Kanal</th>
                       <th className="money">Tutar (TL)</th>
                       <th className="money hide-mobile">Güncel Bakiye</th>
-                      {flowTab === "income" ? (
-                        <>
-                          <th>Skor</th>
-                          <th>Daire</th>
-                        </>
-                      ) : (
-                        <th>Kategori</th>
-                      )}
+                      <th>Kategori</th>
                       <th>Durum</th>
                     </tr>
                   </thead>
@@ -1123,23 +998,14 @@ export function BankPage() {
                           <td>
                             <input
                               type="checkbox"
-                              disabled={
-                                flowTab === "income"
-                                  ? tx.matchStatus === "MATCHED"
-                                  : tx.matchStatus === "EXPENSE" || !!tx.matchedExpenseId
-                              }
+                              aria-label={`${tx.description ?? "Gider"} satırını seç`}
+                              disabled={tx.matchStatus === "EXPENSE" || !!tx.matchedExpenseId}
                               checked={selected.includes(tx.id)}
                               onChange={() => toggle(tx.id)}
                             />
                           </td>
                           <td>
-                            {new Date(tx.transactionDate).toLocaleString("tr-TR", {
-                              day: "2-digit",
-                              month: "2-digit",
-                              year: "numeric",
-                              hour: "2-digit",
-                              minute: "2-digit",
-                            })}
+                            {formatDateTr(tx.transactionDate)}
                           </td>
                           <td>{tx.operationType ?? "—"}</td>
                           <td className="hide-mobile max-w-[280px] truncate">
@@ -1153,12 +1019,6 @@ export function BankPage() {
                           <td className="money hide-mobile">
                             {tx.runningBalance != null ? formatMoney(tx.runningBalance) : "—"}
                           </td>
-                          {flowTab === "income" ? (
-                            <>
-                              <td>{tx.matchScore ?? "—"}</td>
-                              <td>{tx.matchedUnitId ?? "—"}</td>
-                            </>
-                          ) : (
                             <td>
                               {tx.matchStatus === "EXPENSE" ? (
                                 <span className="muted text-sm">Kaydedildi</span>
@@ -1181,7 +1041,6 @@ export function BankPage() {
                                 </select>
                               )}
                             </td>
-                          )}
                           <td>
                             <span className={statusBadge(tx.matchStatus)}>
                               {bankMatchStatusLabel(tx.matchStatus)}
@@ -1195,14 +1054,14 @@ export function BankPage() {
                         <td colSpan={11} className="muted py-8 text-center">
                           {gridSearch.trim()
                             ? "Aramanızla eşleşen hareket yok."
-                            : flowTab === "income"
-                              ? "Bu dönemde gelir hareketi yok. Excel yükleyin."
-                              : "Bu dönemde gider hareketi yok. Excel yükleyin."}
+                            : "Bu dönemde gider hareketi yok. Excel yükleyin."}
                         </td>
                       </tr>
                     ) : null}
                   </tbody>
                 </table>
+                </div>
+                )}
               </section>
             </>
           ) : null}

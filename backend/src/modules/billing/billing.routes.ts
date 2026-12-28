@@ -19,7 +19,7 @@ import { writeAudit } from "../../shared/audit/audit.js";
 import { authenticate, getTenantId, requirePermission } from "../../shared/auth/auth-guards.js";
 import { Permission } from "../../shared/auth/rbac.js";
 import { AppError } from "../../shared/errors/app-error.js";
-import { Money, MoneyStringSchema, money, moneyToString } from "../../shared/utils/money.js";
+import { Money, MoneyStringSchema, money, moneyToString, signedMoney } from "../../shared/utils/money.js";
 import { nextChargeStatus, planOldestFirst } from "../payments/allocation.js";
 import { getAidatExemptUnitIds, isUnitAidatExempt } from "./aidat-exemption.js";
 import {
@@ -76,6 +76,10 @@ function fieldValue(
   if (item?.value == null) return undefined;
   return String(item.value);
 }
+
+/** Rapor toplamları kuruş (tam sayı) üzerinden hesaplanır. */
+const toCents = (value: string | number): number => Math.round(Number(value) * 100);
+const fromCents = (cents: number): string => (cents / 100).toFixed(2);
 
 const CARRY_TYPES: ReadonlySet<string> = new Set(["AIDAT", "YAKIT", "DIGER", "DEVIR"]);
 
@@ -244,7 +248,7 @@ async function buildYakitImportPlan(input: {
       };
     }
 
-    const paid = money(existing.amount).minus(money(existing.openAmount));
+    const paid = signedMoney(existing.amount).minus(signedMoney(existing.openAmount));
     const hasAlloc = (movementByUnit.get(unit.id) ?? 0) > 0;
     if (!paid.isZero() || hasAlloc) {
       return {
@@ -561,9 +565,9 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
       if (body.carryForwardFromPeriod) {
         const carry = await pool.query<{ unit_count: string; total_open: string }>(
           `
-          SELECT
-            COUNT(DISTINCT c.unit_id)::text AS unit_count,
-            COALESCE(SUM(c.open_amount), 0)::text AS total_open
+          SELECT COUNT(*)::text AS unit_count, COALESCE(SUM(net), 0)::text AS total_open
+          FROM (
+          SELECT c.unit_id, SUM(c.open_amount) AS net
           FROM charge c
           JOIN charge_type ct ON ct.id = c.charge_type_id
           WHERE c.tenant_id = $1
@@ -572,12 +576,14 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
             AND c.status <> 'CANCELLED'
             AND c.status <> 'CARRIED_FORWARD'
             AND ct.code IN ('AIDAT', 'YAKIT', 'DIGER', 'DEVIR')
-            AND c.open_amount::numeric > 0
             AND c.unit_id = ANY($4::bigint[])
+          GROUP BY c.unit_id
+          HAVING SUM(c.open_amount) <> 0
+          ) per_unit
           `,
           [tenantId, body.siteId, body.carryForwardFromPeriod, body.unitIds],
         );
-        carryForwardTotal = money(Number(carry.rows[0]?.total_open ?? 0).toFixed(2));
+        carryForwardTotal = signedMoney(Number(carry.rows[0]?.total_open ?? 0).toFixed(2));
         carryForwardUnitCount = Number(carry.rows[0]?.unit_count ?? 0);
       }
 
@@ -712,10 +718,12 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
           });
           for (const row of source) {
             if (!wanted.has(row.unitId) || !CARRY_TYPES.has(row.typeCode)) continue;
-            const open = money(row.openAmount);
+            const open = signedMoney(row.openAmount);
             if (open.isZero()) continue;
             carryByUnit.set(row.unitId, (carryByUnit.get(row.unitId) ?? Money.zero()).plus(open));
           }
+          // Borcu ile alacağı birbirini götüren dairede devredilecek tutar yok
+          for (const [unitId, net] of carryByUnit) if (net.isZero()) carryByUnit.delete(unitId);
         }
         if (components.length === 0 && carryByUnit.size === 0) {
           throw new AppError(
@@ -876,14 +884,14 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
                 eq(charges.tenantId, tenantId),
                 eq(charges.siteId, body.siteId),
                 eq(charges.period, body.carryForwardFromPeriod),
-                inArray(charges.unitId, body.unitIds),
+                inArray(charges.unitId, [...carryByUnit.keys()]),
                 inArray(chargeTypes.code, ["AIDAT", "YAKIT", "DIGER", "DEVIR"]),
                 notInArray(charges.status, ["CANCELLED", "CARRIED_FORWARD"]),
               ),
             );
 
           for (const row of previousOpen) {
-            if (money(row.openAmount).isZero()) continue;
+            if (signedMoney(row.openAmount).isZero()) continue;
             await tx
               .update(charges)
               .set({
@@ -982,20 +990,20 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
       );
 
       const items = result.rows.map((row) => {
-        const total = money(Number(row.principal_total).toFixed(2));
-        const open = money(Number(row.principal_open).toFixed(2));
-        const carried = money(Number(row.carried_total).toFixed(2));
-        const postedPaid = money(Number(row.posted_paid).toFixed(2));
+        const totalCents = toCents(row.principal_total);
+        const openCents = toCents(row.principal_open);
+        const carriedCents = toCents(row.carried_total);
+        const postedPaidCents = toCents(row.posted_paid);
         return {
           period: row.period,
           dueDate: row.due_date,
           chargeCount: Number(row.charge_count),
           unitCount: Number(row.unit_count),
-          principalTotal: moneyToString(total),
-          paidAmount: moneyToString(total.minus(open).minus(carried)),
-          carriedAmount: moneyToString(carried),
-          principalOpen: moneyToString(open),
-          canDelete: postedPaid.isZero() && carried.isZero(),
+          principalTotal: fromCents(totalCents),
+          paidAmount: fromCents(totalCents - openCents - carriedCents),
+          carriedAmount: fromCents(carriedCents),
+          principalOpen: fromCents(openCents),
+          canDelete: postedPaidCents === 0 && carriedCents === 0,
         };
       });
 
@@ -1203,21 +1211,21 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
       const rows = result.rows.map((row) => {
         const dueDate = row.due_date ? new Date(row.due_date) : null;
         const overdue = dueDate ? isPastDue(dueDate, asOf) : false;
-        const principalTotal = money(Number(row.principal_total).toFixed(2));
-        const principalOpen = money(Number(row.principal_open).toFixed(2));
-        const carried = money(Number(row.carried_amount).toFixed(2));
-        const paidAmountMoney = principalTotal.minus(principalOpen).minus(carried);
-        const paidAmount = moneyToString(paidAmountMoney);
-        const canRemove = paidAmountMoney.isZero() && carried.isZero();
+        const principalTotalCents = toCents(row.principal_total);
+        const principalOpenCents = toCents(row.principal_open);
+        const carriedCents = toCents(row.carried_amount);
+        const paidAmountCents = principalTotalCents - principalOpenCents - carriedCents;
+        const paidAmount = fromCents(paidAmountCents);
+        const canRemove = paidAmountCents === 0 && carriedCents === 0;
         const faiz =
-          overdue && config?.lateFeeEnabled === "true" && !principalOpen.isZero()
-            ? calculateLateFee(moneyToString(principalOpen), String(lateFeeRate))
+          overdue && config?.lateFeeEnabled === "true" && principalOpenCents > 0
+            ? calculateLateFee(fromCents(principalOpenCents), String(lateFeeRate))
             : "0.00";
-        const remaining = moneyToString(principalOpen.plus(money(faiz)));
+        const remaining = fromCents(principalOpenCents + toCents(faiz));
 
         let paymentStatus: "PAID" | "PARTIAL" | "OPEN" | "CARRIED" = "OPEN";
-        if (principalOpen.isZero()) paymentStatus = carried.isZero() ? "PAID" : "CARRIED";
-        else if (!paidAmountMoney.isZero()) paymentStatus = "PARTIAL";
+        if (principalOpenCents <= 0) paymentStatus = carriedCents === 0 ? "PAID" : "CARRIED";
+        else if (paidAmountCents !== 0) paymentStatus = "PARTIAL";
 
         return {
           unitId: Number(row.unit_id),
@@ -1230,18 +1238,18 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
           aidatDueDate: row.aidat_due_date ? new Date(row.aidat_due_date) : null,
           yakitDueDate: row.yakit_due_date ? new Date(row.yakit_due_date) : null,
           digerDueDate: row.diger_due_date ? new Date(row.diger_due_date) : null,
-          aidatAmount: Number(row.aidat_amount).toFixed(2),
-          aidatOpen: Number(row.aidat_open).toFixed(2),
-          yakitAmount: Number(row.yakit_amount).toFixed(2),
-          yakitOpen: Number(row.yakit_open).toFixed(2),
-          digerAmount: Number(row.diger_amount).toFixed(2),
-          digerOpen: Number(row.diger_open).toFixed(2),
-          devirAmount: Number(row.devir_amount).toFixed(2),
-          devirOpen: Number(row.devir_open).toFixed(2),
-          principalTotal: moneyToString(principalTotal),
+          aidatAmount: fromCents(toCents(row.aidat_amount)),
+          aidatOpen: fromCents(toCents(row.aidat_open)),
+          yakitAmount: fromCents(toCents(row.yakit_amount)),
+          yakitOpen: fromCents(toCents(row.yakit_open)),
+          digerAmount: fromCents(toCents(row.diger_amount)),
+          digerOpen: fromCents(toCents(row.diger_open)),
+          devirAmount: fromCents(toCents(row.devir_amount)),
+          devirOpen: fromCents(toCents(row.devir_open)),
+          principalTotal: fromCents(principalTotalCents),
           paidAmount,
-          carriedAmount: moneyToString(carried),
-          principalOpen: moneyToString(principalOpen),
+          carriedAmount: fromCents(carriedCents),
+          principalOpen: fromCents(principalOpenCents),
           lateFeeRatePercent: String(lateFeeRate),
           faiz,
           isOverdue: overdue,
@@ -1250,34 +1258,34 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
           paymentStatus,
           canRemove,
           hasMovement: !canRemove,
-          canCollect: !principalOpen.isZero(),
+          canCollect: principalOpenCents > 0,
         };
       });
 
       const totals = rows.reduce(
         (acc, r) => ({
-          aidat: acc.aidat.plus(money(r.aidatAmount)),
-          yakit: acc.yakit.plus(money(r.yakitAmount)),
-          diger: acc.diger.plus(money(r.digerAmount)),
-          devir: acc.devir.plus(money(r.devirAmount)),
-          principalTotal: acc.principalTotal.plus(money(r.principalTotal)),
-          paidAmount: acc.paidAmount.plus(money(r.paidAmount)),
-          carried: acc.carried.plus(money(r.carriedAmount)),
-          principalOpen: acc.principalOpen.plus(money(r.principalOpen)),
-          faiz: acc.faiz.plus(money(r.faiz)),
-          remaining: acc.remaining.plus(money(r.remaining)),
+          aidat: acc.aidat + toCents(r.aidatAmount),
+          yakit: acc.yakit + toCents(r.yakitAmount),
+          diger: acc.diger + toCents(r.digerAmount),
+          devir: acc.devir + toCents(r.devirAmount),
+          principalTotal: acc.principalTotal + toCents(r.principalTotal),
+          paidAmount: acc.paidAmount + toCents(r.paidAmount),
+          carried: acc.carried + toCents(r.carriedAmount),
+          principalOpen: acc.principalOpen + toCents(r.principalOpen),
+          faiz: acc.faiz + toCents(r.faiz),
+          remaining: acc.remaining + toCents(r.remaining),
         }),
         {
-          aidat: Money.zero(),
-          yakit: Money.zero(),
-          diger: Money.zero(),
-          devir: Money.zero(),
-          principalTotal: Money.zero(),
-          paidAmount: Money.zero(),
-          carried: Money.zero(),
-          principalOpen: Money.zero(),
-          faiz: Money.zero(),
-          remaining: Money.zero(),
+          aidat: 0,
+          yakit: 0,
+          diger: 0,
+          devir: 0,
+          principalTotal: 0,
+          paidAmount: 0,
+          carried: 0,
+          principalOpen: 0,
+          faiz: 0,
+          remaining: 0,
         },
       );
 
@@ -1289,17 +1297,17 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
         lateFeeRatePercent: String(lateFeeRate),
         rows,
         totals: {
-          aidat: moneyToString(totals.aidat),
-          yakit: moneyToString(totals.yakit),
-          diger: moneyToString(totals.diger),
-          devir: moneyToString(totals.devir),
-          principalTotal: moneyToString(totals.principalTotal),
-          paidAmount: moneyToString(totals.paidAmount),
-          carried: moneyToString(totals.carried),
-          principalOpen: moneyToString(totals.principalOpen),
-          faiz: moneyToString(totals.faiz),
-          remaining: moneyToString(totals.remaining),
-          totalDue: moneyToString(totals.remaining),
+          aidat: fromCents(totals.aidat),
+          yakit: fromCents(totals.yakit),
+          diger: fromCents(totals.diger),
+          devir: fromCents(totals.devir),
+          principalTotal: fromCents(totals.principalTotal),
+          paidAmount: fromCents(totals.paidAmount),
+          carried: fromCents(totals.carried),
+          principalOpen: fromCents(totals.principalOpen),
+          faiz: fromCents(totals.faiz),
+          remaining: fromCents(totals.remaining),
+          totalDue: fromCents(totals.remaining),
         },
       };
     },
@@ -1635,9 +1643,9 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
           throw new AppError("NO_OPEN_CHARGES", "Bu dönemde açık borç yok.", 400);
         }
 
-        const openTotal = open.reduce((acc, c) => acc.plus(money(c.openAmount)), Money.zero());
+        const openTotal = open.reduce((acc, c) => acc.plus(signedMoney(c.openAmount)), Money.zero());
         const payAmount = body.amount ? money(body.amount) : openTotal;
-        if (payAmount.isZero()) {
+        if (payAmount.lte(Money.zero())) {
           throw new AppError("INVALID_AMOUNT", "Ödeme tutarı 0 olamaz.", 400);
         }
 
@@ -1983,8 +1991,8 @@ export async function billingRoutes(app: FastifyInstance): Promise<void> {
               period: sourcePeriod,
               unitId: body.unitId,
             })
-          ).filter((c) => CARRY_TYPES.has(c.typeCode) && !money(c.openAmount).isZero());
-          const carryTotal = source.reduce((acc, c) => acc.plus(money(c.openAmount)), Money.zero());
+          ).filter((c) => CARRY_TYPES.has(c.typeCode) && !signedMoney(c.openAmount).isZero());
+          const carryTotal = source.reduce((acc, c) => acc.plus(signedMoney(c.openAmount)), Money.zero());
           if (!carryTotal.isZero()) {
             const [row] = await tx
               .insert(charges)

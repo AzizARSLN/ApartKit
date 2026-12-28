@@ -108,8 +108,9 @@ const ROLE_PERMISSIONS: Record<SystemRole, Permission[]> = {
     Permission.AUDIT_READ,
   ],
   EMPLOYEE: [Permission.SITE_READ, Permission.TICKET_MANAGE],
-  OWNER: [Permission.SITE_READ, Permission.UNIT_READ],
-  RENTER: [Permission.SITE_READ, Permission.UNIT_READ],
+  // Sakin yalnızca kendi dairesini /me uçlarından görür; yönetim uçlarına izni yoktur
+  OWNER: [],
+  RENTER: [],
 };
 
 export function permissionsForRoles(roles: SystemRole[]): Set<Permission> {

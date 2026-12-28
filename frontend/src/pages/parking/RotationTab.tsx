@@ -52,6 +52,7 @@ export function RotationTab({
   const [startUnitNo, setStartUnitNo] = useState(plan?.startUnitNo ?? units[0]?.unitNo ?? "");
   const [decisionNo, setDecisionNo] = useState(plan?.decisionNo ?? "");
   const [decisionDate, setDecisionDate] = useState(plan?.decisionDate?.slice(0, 10) ?? "");
+  const [includeOpenHolders, setIncludeOpenHolders] = useState(true);
   const [reopened, setReopened] = useState(false);
   const locked = plan?.status === "FINALIZED" && !reopened;
   const unitNos = [...new Set(units.map((u) => u.unitNo))];
@@ -61,7 +62,7 @@ export function RotationTab({
     mutationFn: () =>
       api<RotationPreview>("/parking/rotation/preview", {
         method: "POST",
-        body: JSON.stringify({ siteId, termYear, startUnitNo }),
+        body: JSON.stringify({ siteId, termYear, startUnitNo, includeOpenHolders }),
       }),
   });
   const apply = useMutation({
@@ -72,6 +73,7 @@ export function RotationTab({
           siteId,
           termYear,
           startUnitNo,
+          includeOpenHolders,
           decisionNo: decisionNo.trim(),
           decisionDate: decisionDate || undefined,
           finalize,
@@ -137,8 +139,9 @@ export function RotationTab({
           <div>
             <h2 className="text-lg">{termYear} dağıtımını hazırla</h2>
             <p className="muted text-sm mt-1 max-w-[70ch]">
-              Kapalıda yer isteyenler sırayla yerleşir. Boş yer yetmezse {termYear - 1} yılında kapalıda olanlar,
-              seçtiğiniz daireden başlayarak açığa geçer. Engelli önceliği olan talepler her zaman öndedir.
+              Seçtiğiniz daireden başlayarak açıktakiler sırayla kapalıya girer, {termYear - 1} yılında kapalıda
+              olanlar aynı sırayla açığa çıkar. Önce her daire bir yer alır, ek araçlar artan yerlere yerleşir.
+              Engelli önceliği olan talepler her zaman öndedir.
             </p>
           </div>
           <div className="grid gap-4 sm:grid-cols-3">
@@ -176,12 +179,30 @@ export function RotationTab({
               />
             </Field>
           </div>
+          <label className="flex items-start gap-2 text-sm">
+            <input
+              className="mt-1"
+              type="checkbox"
+              checked={includeOpenHolders}
+              onChange={(e) => {
+                setIncludeOpenHolders(e.target.checked);
+                preview.reset();
+              }}
+            />
+            <span>
+              Açıktaki bütün daireler sıraya girsin
+              <span className="muted block">
+                Kapatırsanız yalnızca kapalı otopark talebi olan daireler içeri alınır. Açık otopark isteyenler her
+                iki durumda da dışarıda kalır.
+              </span>
+            </span>
+          </label>
           <FormError error={preview.error ?? apply.error} />
           {spotCount === 0 ? (
             <p className="text-sm">Dağıtım için önce Yerleşim sekmesinden park yeri ekleyin.</p>
           ) : null}
           <button className="btn" type="submit" disabled={!startUnitNo || spotCount === 0 || preview.isPending}>
-            {preview.isPending ? "Hesaplanıyor…" : `${openRequests} talep için dağıtımı göster`}
+            {preview.isPending ? "Hesaplanıyor…" : `Dağıtımı göster${openRequests ? ` (${openRequests} talep)` : ""}`}
           </button>
         </form>
       )}
@@ -193,8 +214,8 @@ export function RotationTab({
               <h2 className="text-lg">Önerilen dağıtım, henüz kaydedilmedi</h2>
               <p className="muted text-sm mt-1">
                 Kapalıda {result.summary.coveredAssigned}/{result.summary.coveredTotal}, açıkta{" "}
-                {result.summary.openAssigned}/{result.summary.openTotal} yer dolu. {result.summary.movedInCount} daire
-                kapalıya, {result.summary.movedOutCount} daire açığa geçiyor.
+                {result.summary.openAssigned}/{result.summary.openTotal} yer dolu. {result.summary.movedInCount} araç
+                kapalıya, {result.summary.movedOutCount} araç açığa geçiyor.
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -219,10 +240,10 @@ export function RotationTab({
           </div>
           {result.waitlist.length > 0 ? (
             <div className="waitlist">
-              <h3>Yedekte kalan {result.waitlist.length} talep</h3>
+              <h3>Yer bekleyen {result.waitlist.length} kayıt</h3>
               <ul className="plain-list">
-                {result.waitlist.map((w) => (
-                  <li key={`${w.unitId}-${w.requestId ?? "yok"}`}>
+                {result.waitlist.map((w, i) => (
+                  <li key={`${w.unitId}-${w.requestId ?? i}`}>
                     <strong>{unitLabel(unitById.get(w.unitId) ?? w)}</strong>
                     <span className="plate">{w.plate || "Plaka yok"}</span>
                     <span className="muted">{w.reason}</span>

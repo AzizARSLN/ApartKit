@@ -12,9 +12,12 @@ type Ticket = {
   status: string;
   priority: string;
   createdAt: string;
+  /** Sakin mobil uygulamadan açtı; yazılan yanıtı görebilir */
+  fromResident: boolean;
+  createdByName: string | null;
 };
 
-type Comment = { id: number; body: string; createdAt: string; authorName: string | null };
+type Comment = { isPublic: boolean; id: number; body: string; createdAt: string; authorName: string | null };
 
 const STATUSES = [
   { value: "OPEN", label: "Açık" },
@@ -37,6 +40,7 @@ function priorityLabel(value: string): string {
 function TicketDetail({ ticket, onChanged }: { ticket: Ticket; onChanged: () => Promise<void> }) {
   const qc = useQueryClient();
   const [body, setBody] = useState("");
+  const [isPublic, setIsPublic] = useState(ticket.fromResident);
   const comments = useQuery({
     queryKey: ["ticket-comments", ticket.id],
     queryFn: () => api<Comment[]>(`/tickets/${ticket.id}/comments`),
@@ -48,7 +52,7 @@ function TicketDetail({ ticket, onChanged }: { ticket: Ticket; onChanged: () => 
   });
   const addComment = useMutation({
     mutationFn: () =>
-      api(`/tickets/${ticket.id}/comments`, { method: "POST", body: JSON.stringify({ body }) }),
+      api(`/tickets/${ticket.id}/comments`, { method: "POST", body: JSON.stringify({ body, isPublic }) }),
     onSuccess: async () => {
       setBody("");
       await qc.invalidateQueries({ queryKey: ["ticket-comments", ticket.id] });
@@ -61,6 +65,7 @@ function TicketDetail({ ticket, onChanged }: { ticket: Ticket; onChanged: () => 
         <h2 className="text-lg">{ticket.title}</h2>
         <p className="muted text-sm">
           {ticket.unitNo ? `Daire ${ticket.unitNo} · ` : ""}
+          {ticket.fromResident ? `${ticket.createdByName} · ` : ""}
           {priorityLabel(ticket.priority)} · {formatDateTr(ticket.createdAt)}
         </p>
         {ticket.description ? <p className="text-sm mt-2 whitespace-pre-wrap">{ticket.description}</p> : null}
@@ -82,7 +87,7 @@ function TicketDetail({ ticket, onChanged }: { ticket: Ticket; onChanged: () => 
       </label>
       <FormError error={patch.error} />
       <div className="space-y-2">
-        <h3 className="section-label">Notlar</h3>
+        <h3 className="section-label">{ticket.fromResident ? "Yazışma ve notlar" : "Notlar"}</h3>
         {comments.isLoading ? <LoadingRows rows={1} /> : null}
         {comments.isError ? <ErrorState error={comments.error} /> : null}
         {comments.data?.length === 0 ? <p className="muted text-sm">Henüz not yok.</p> : null}
@@ -92,6 +97,7 @@ function TicketDetail({ ticket, onChanged }: { ticket: Ticket; onChanged: () => 
               <p className="whitespace-pre-wrap">{c.body}</p>
               <p className="muted text-xs">
                 {c.authorName ?? "—"} · {formatDateTr(c.createdAt)}
+                {ticket.fromResident && !c.isPublic ? " · yalnızca yönetim görür" : ""}
               </p>
             </li>
           ))}
@@ -99,11 +105,17 @@ function TicketDetail({ ticket, onChanged }: { ticket: Ticket; onChanged: () => 
         <textarea
           className="input"
           rows={2}
-          placeholder="Not ekleyin"
-          aria-label="Not"
+          placeholder={isPublic ? "Sakine yanıt yazın" : "Not ekleyin"}
+          aria-label={isPublic ? "Sakine yanıt" : "Not"}
           value={body}
           onChange={(e) => setBody(e.target.value)}
         />
+        {ticket.fromResident ? (
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={isPublic} onChange={(e) => setIsPublic(e.target.checked)} />
+            Sakin de görsün
+          </label>
+        ) : null}
         <FormError error={addComment.error} />
         <button
           className="btn btn-ghost btn-sm"
@@ -111,7 +123,7 @@ function TicketDetail({ ticket, onChanged }: { ticket: Ticket; onChanged: () => 
           disabled={!body.trim() || addComment.isPending}
           onClick={() => addComment.mutate()}
         >
-          Notu kaydet
+          {isPublic ? "Yanıtı gönder" : "Notu kaydet"}
         </button>
       </div>
     </div>

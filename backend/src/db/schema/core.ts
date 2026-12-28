@@ -1,4 +1,6 @@
+import { sql } from "drizzle-orm";
 import {
+  type AnyPgColumn,
   bigint,
   boolean,
   index,
@@ -39,7 +41,10 @@ export const users = pgTable(
     tenantId: bigint("tenant_id", { mode: "number" })
       .notNull()
       .references(() => tenants.id),
-    email: varchar("email", { length: 255 }).notNull(),
+    /** Yönetim e-postayla, sakin e-posta ya da cep telefonuyla girer; biri doludur. */
+    email: varchar("email", { length: 255 }),
+    phone: varchar("phone", { length: 32 }),
+    personId: bigint("person_id", { mode: "number" }).references((): AnyPgColumn => persons.id),
     passwordHash: text("password_hash").notNull(),
     fullName: varchar("full_name", { length: 200 }).notNull(),
     status: varchar("status", { length: 32 }).notNull().default("ACTIVE"),
@@ -50,6 +55,8 @@ export const users = pgTable(
   },
   (t) => [
     uniqueIndex("ux_user_tenant_email").on(t.tenantId, t.email),
+    uniqueIndex("ux_user_tenant_phone").on(t.tenantId, t.phone).where(sql`phone IS NOT NULL`),
+    uniqueIndex("ux_user_person").on(t.personId).where(sql`person_id IS NOT NULL`),
     index("ix_user_tenant").on(t.tenantId),
   ],
 );
@@ -229,6 +236,29 @@ export const persons = pgTable(
     updatedBy: bigint("updated_by", { mode: "number" }),
   },
   (t) => [index("ix_person_tenant").on(t.tenantId)],
+);
+
+/** Sakinin mobil uygulamaya ilk girişi ya da yeni şifresi için tek kullanımlık kod. */
+export const residentInvites = pgTable(
+  "resident_invite",
+  {
+    id: bigint("id", { mode: "number" }).generatedAlwaysAsIdentity().primaryKey(),
+    tenantId: bigint("tenant_id", { mode: "number" })
+      .notNull()
+      .references(() => tenants.id),
+    personId: bigint("person_id", { mode: "number" })
+      .notNull()
+      .references(() => persons.id),
+    codeHash: varchar("code_hash", { length: 128 }).notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    usedAt: timestamp("used_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    createdBy: bigint("created_by", { mode: "number" }),
+  },
+  (t) => [
+    uniqueIndex("ux_resident_invite_code").on(t.codeHash),
+    index("ix_resident_invite_person").on(t.personId),
+  ],
 );
 
 export const unitOwnerships = pgTable(

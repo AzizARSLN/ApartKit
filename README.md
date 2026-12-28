@@ -66,6 +66,8 @@ npm run dev            # http://localhost:5173
 
 Tests: `npm test` in `backend` and `frontend`.
 
+Mobile app (iOS and Android, resident + manager): `mobile/`, see [docs/mobil-uygulama.md](docs/mobil-uygulama.md).
+
 ## Stack
 
 A modular monolith with no queues or caches to operate.

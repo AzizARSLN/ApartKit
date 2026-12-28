@@ -1,5 +1,6 @@
 import {
   bigint,
+  boolean,
   index,
   numeric,
   pgTable,
@@ -37,6 +38,7 @@ export const tickets = pgTable(
   (t) => [
     index("ix_ticket_tenant_site").on(t.tenantId, t.siteId),
     index("ix_ticket_status").on(t.siteId, t.status),
+    index("ix_ticket_unit").on(t.unitId),
   ],
 );
 
@@ -49,6 +51,8 @@ export const ticketComments = pgTable(
       .references(() => tickets.id),
     body: text("body").notNull(),
     createdBy: bigint("created_by", { mode: "number" }).notNull(),
+    /** true: talebi açan sakin de görür; false: yalnızca yönetim notu */
+    isPublic: boolean("is_public").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("ix_ticket_comment_ticket").on(t.ticketId)],

@@ -19,6 +19,8 @@ import { personnelRoutes } from "./modules/personnel/personnel.routes.js";
 import { reportRoutes } from "./modules/reports/reports.routes.js";
 import { residentRoutes } from "./modules/residents/residents.routes.js";
 import { kurumRoutes } from "./modules/kurum/kurum.routes.js";
+import { residentAccessRoutes } from "./modules/resident-app/access.routes.js";
+import { meRoutes } from "./modules/resident-app/me.routes.js";
 import { siteRoutes } from "./modules/sites/sites.routes.js";
 import { isAppError } from "./shared/errors/app-error.js";
 
@@ -117,6 +119,8 @@ export async function buildApp() {
       await api.register(parkingRoutes);
       await api.register(auditRoutes);
       await api.register(decisionRoutes);
+      await api.register(residentAccessRoutes);
+      await api.register(meRoutes);
     },
     { prefix: "/api/v1" },
   );

@@ -1,7 +1,10 @@
-import { type FormEvent, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { type FormEvent, useEffect, useState } from "react";
 import { Navigate } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { WindowGrid } from "../components/WindowGrid";
+import { api } from "../lib/api";
+import { siteTitle } from "../lib/siteTitle";
 
 export function LoginPage() {
   const { session, login } = useAuth();
@@ -10,6 +13,16 @@ export function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  const siteQuery = useQuery({
+    queryKey: ["public-site"],
+    queryFn: () => api<{ name: string | null }>("/public/site"),
+    staleTime: Infinity,
+  });
+  const siteName = siteQuery.data?.name ? siteTitle(siteQuery.data.name) : null;
+  useEffect(() => {
+    if (siteName) document.title = siteName;
+  }, [siteName]);
 
   if (session) return <Navigate to="/dashboard" replace />;
 
@@ -30,9 +43,8 @@ export function LoginPage() {
     <div className="login-page">
       <WindowGrid level={email.length + password.length} />
       <main className="login-sheet">
-        <div className="brand login-wordmark">ApartKit</div>
         <form onSubmit={onSubmit} className="login-form">
-          <h1>Giriş yap</h1>
+          <h1>{siteName ?? (siteQuery.isLoading ? "\u00a0" : "ApartKit")}</h1>
           <label className="login-field">
             <span>E-posta</span>
             <input

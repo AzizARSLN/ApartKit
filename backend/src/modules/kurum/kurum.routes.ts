@@ -45,6 +45,12 @@ async function loadKurumBundle(kurumId: number) {
 }
 
 export async function kurumRoutes(app: FastifyInstance): Promise<void> {
+  // Giriş ekranı oturum açılmadan sitenin adını gösterir; birden fazla kurum varsa ad verilmez.
+  app.get("/public/site", async () => {
+    const rows = await db.select({ name: kurums.name }).from(kurums).limit(2);
+    return { name: rows.length === 1 ? rows[0].name : null };
+  });
+
   app.get(
     "/kurum/me",
     { preHandler: [authenticate, requirePermission(Permission.TENANT_READ)] },

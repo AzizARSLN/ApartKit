@@ -41,12 +41,21 @@ describe("bank fingerprint", () => {
       bankAccountId: 1,
       transactionDate: "2099-01-01",
       valueDate: null,
-      amount: "999.00",
-      direction: "OUT",
+      amount: "1.00",
+      direction: "IN",
       senderIban: null,
       bankReference: "ABC123",
       normalizedDescription: "y",
     });
     expect(a).toBe(b);
+  });
+
+  it("keeps a transfer and its fee apart although they share a receipt number", () => {
+    const row = (amount: string) =>
+      buildBankFingerprint({
+        bankAccountId: 1, transactionDate: "2026-10-24", valueDate: null, amount, direction: "OUT",
+        senderIban: null, bankReference: "24102026100020003000", normalizedDescription: null,
+      });
+    expect(row("5600.00")).not.toBe(row("8.37"));
   });
 });

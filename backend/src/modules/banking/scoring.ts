@@ -1,5 +1,4 @@
 import { normalizeDescription } from "./fingerprint.js";
-import { money } from "../../shared/utils/money.js";
 
 export type MatchClassification = "AUTO_CONFIDENT" | "SUGGESTED" | "REVIEW_REQUIRED";
 export type MatchStatusMapped = "SUGGESTED" | "REVIEW_REQUIRED" | "UNMATCHED";
@@ -20,6 +19,8 @@ export type UnitScoreCandidate = {
   hasIbanMapping: boolean;
   hasIbanPaymentHistory: boolean;
   hasPaymentHistory: boolean;
+  /** Bu gönderenin daha önce onaylanan ödemesi bu daireye işlenmiş */
+  hasPayerHistory?: boolean;
 };
 
 export type ScoreResult = {
@@ -44,47 +45,34 @@ export function scoreToClassification(score: number): MatchClassification {
   return "REVIEW_REQUIRED";
 }
 
-/** Extract block/unit hints from bank description (TR/EN patterns). */
+/** Bankanın eklediği "Banka: 0064 SN: 387" ve "SN: 123" numaraları daire numarası sanılmasın. */
+function withoutBankCodes(description: string): string {
+  return description.replace(/Banka\s*:\s*\d+/gi, " ").replace(/\bSN\s*:\s*\d+/gi, " ");
+}
+
+/** Açıklamadaki daire yazımları: "18 Nolu Daire", "D.No: 16", "No.32 daire", "DAİRE/13", "31 Numara", "A BLOK 12"… */
 export function extractUnitRefs(description: string | null | undefined): UnitRefHint[] {
   if (!description) return [];
-  const text = description.toUpperCase();
+  const raw = withoutBankCodes(description);
+  const text = normalizeDescription(raw);
   const found: UnitRefHint[] = [];
 
-  const push = (blockHint: string | null, unitNo: string) => {
-    const normalizedUnit = String(Number(unitNo) || unitNo).replace(/^0+/, "") || unitNo;
-    const key = `${blockHint ?? ""}|${normalizedUnit}`;
-    if (found.some((f) => `${f.blockHint ?? ""}|${f.unitNo}` === key)) return;
-    found.push({ blockHint, unitNo: normalizedUnit });
+  const push = (blockHint: string | null, no: string) => {
+    const unitNo = normalizeUnitNo(no);
+    if (found.some((f) => f.unitNo === unitNo && (f.blockHint === blockHint || blockHint === null))) return;
+    found.push({ blockHint, unitNo });
   };
 
-  for (const m of text.matchAll(/([A-Z0-9]+)\s*BLOK\s*(?:DAIRE\s*)?(\d+)/g)) {
-    push(m[1], m[2]);
+  for (const m of text.matchAll(/\b([A-Z0-9]+) BLOK (?:(?:DAIRE|D|NO) )*(\d{1,4})\b/g)) push(m[1], m[2]);
+  for (const m of raw.toUpperCase().matchAll(/(?<![A-Z0-9])([A-Z]\d?)\s*[/-]\s*(\d{1,4})\b/g)) push(m[1], m[2]);
+  for (const pattern of [
+    /\bDAIRE ?(?:NO |NUMARA |N )?(\d{1,4})\b/g,
+    /\bD ?(?:NO |N )?(\d{1,4})\b/g,
+    /\b(?:NO|NUMARA) (\d{1,4})\b/g,
+    /\b(\d{1,4}) ?(?:NOLU|NO LU|NUMARALI|NUMARA|DAIRE)\b/g,
+  ]) {
+    for (const m of text.matchAll(pattern)) push(null, m[1]);
   }
-  for (const m of text.matchAll(/\b([A-Z0-9]+)\s*[\/\-]\s*(\d+)\b/g)) {
-    push(m[1], m[2]);
-  }
-  for (const m of text.matchAll(/\bDAIRE\s*(\d+)\b/g)) {
-    push(null, m[1]);
-  }
-  for (const m of text.matchAll(/\bD[:\s](\d+)\b/g)) {
-    push(null, m[1]);
-  }
-  for (const m of text.matchAll(/\bD(\d+)\b/g)) {
-    push(null, m[1]);
-  }
-
-  // Also scan normalized form (punctuation collapsed)
-  const normalized = normalizeDescription(description);
-  for (const m of normalized.matchAll(/([A-Z0-9]+)\s+BLOK\s+(\d+)/g)) {
-    push(m[1], m[2]);
-  }
-  for (const m of normalized.matchAll(/\bDAIRE\s+(\d+)\b/g)) {
-    push(null, m[1]);
-  }
-  for (const m of normalized.matchAll(/\bD\s+(\d+)\b/g)) {
-    push(null, m[1]);
-  }
-
   return found;
 }
 
@@ -109,20 +97,28 @@ function descriptionMatchesUnit(hints: UnitRefHint[], candidate: UnitScoreCandid
     const hb = normalizeBlockToken(hint.blockHint);
     if (!hb) return true;
     if (hb === blockCode || hb === blockName) return true;
-    if (blockCode.startsWith(hb) || hb.startsWith(blockCode)) return true;
+    if (blockCode && (blockCode.startsWith(hb) || hb.startsWith(blockCode))) return true;
   }
   return false;
 }
 
-function nameMatches(senderName: string | null | undefined, personNamesNormalized: string[]): boolean {
-  if (!senderName || personNamesNormalized.length === 0) return false;
-  const sender = normalizeDescription(senderName);
-  if (!sender) return false;
-  return personNamesNormalized.some((p) => {
-    if (!p) return false;
-    return sender.includes(p) || p.includes(sender);
+function nameMatches(
+  tx: { senderName?: string | null; description?: string | null },
+  personNamesNormalized: string[],
+): boolean {
+  const payer = normalizeDescription(tx.senderName);
+  const text = ` ${payer} ${normalizeDescription(withoutBankCodes(tx.description ?? ""))} `;
+  const payerWords = new Set(payer.split(" "));
+  return personNamesNormalized.some((person) => {
+    const words = person.split(" ");
+    if (words.length < 2) return false;
+    // İkinci ad bankada olup kayıtta olmayabilir: ilk ad ve soyad yeter
+    return text.includes(` ${person} `) || (payerWords.has(words[0]) && payerWords.has(words[words.length - 1]));
   });
 }
+
+/** Dairenin kim olduğunu gösteren deliller. Tutar tek başına daire göstermez, çünkü aidat herkeste aynıdır. */
+const IDENTITY_POINTS = 70;
 
 export function scoreUnitCandidate(
   tx: {
@@ -133,39 +129,25 @@ export function scoreUnitCandidate(
   candidate: UnitScoreCandidate,
   hints: UnitRefHint[],
 ): { score: number; reasons: string[] } {
-  let score = 0;
   const reasons: string[] = [];
-
   if (candidate.hasIbanMapping || candidate.hasIbanPaymentHistory) {
-    score += 50;
     reasons.push(candidate.hasIbanMapping ? "IBAN_MAPPING" : "IBAN_PAYMENT_HISTORY");
   }
+  if (candidate.hasPayerHistory) reasons.push("PAYER_HISTORY");
+  if (descriptionMatchesUnit(hints, candidate)) reasons.push("DESCRIPTION_UNIT");
+  if (nameMatches(tx, candidate.personNamesNormalized)) reasons.push("NAME_MATCH");
+  if (reasons.length === 0) return { score: 0, reasons };
 
-  if (descriptionMatchesUnit(hints, candidate)) {
-    score += 40;
-    reasons.push("DESCRIPTION_UNIT");
+  let score = IDENTITY_POINTS + (reasons.length - 1) * 20;
+  if (tx.amount === candidate.openChargeTotal && Number(tx.amount) > 0) {
+    score += 10;
+    reasons.push("AMOUNT_EQUALS_OPEN_TOTAL");
   }
-
-  try {
-    if (money(tx.amount).eq(money(candidate.openChargeTotal)) && !money(tx.amount).isZero()) {
-      score += 30;
-      reasons.push("AMOUNT_EQUALS_OPEN_TOTAL");
-    }
-  } catch {
-    // ignore invalid amounts in scoring
-  }
-
-  if (nameMatches(tx.senderName, candidate.personNamesNormalized)) {
-    score += 20;
-    reasons.push("NAME_MATCH");
-  }
-
   if (candidate.hasPaymentHistory) {
-    score += 20;
+    score += 5;
     reasons.push("PAYMENT_HISTORY");
   }
-
-  return { score, reasons };
+  return { score: Math.min(100, score), reasons };
 }
 
 export function scoreBankTransaction(
@@ -177,14 +159,23 @@ export function scoreBankTransaction(
   candidates: UnitScoreCandidate[],
 ): ScoreResult {
   const hints = extractUnitRefs(tx.description);
-  let best: { unitId: number; score: number; reasons: string[] } | null = null;
+  const scored = candidates
+    .map((candidate) => ({ unitId: candidate.unitId, ...scoreUnitCandidate(tx, candidate, hints) }))
+    .filter((c) => c.score > 0)
+    .sort((a, b) => b.score - a.score);
+  const best = scored[0];
 
-  for (const candidate of candidates) {
-    const { score, reasons } = scoreUnitCandidate(tx, candidate, hints);
-    if (score <= 0) continue;
-    if (!best || score > best.score) {
-      best = { unitId: candidate.unitId, score, reasons };
-    }
+  // Deliller iki ayrı daireyi gösteriyorsa seçim yöneticiye bırakılır.
+  if (scored.length > 1) {
+    const described = scored.filter((c) => c.reasons.includes("DESCRIPTION_UNIT"));
+    const only = described.length === 1 ? described[0] : null;
+    return {
+      unitId: only?.unitId ?? null,
+      score: only ? 60 : 0,
+      classification: "REVIEW_REQUIRED",
+      reasons: [only ? "CONFLICT" : "AMBIGUOUS", ...(only?.reasons ?? [])],
+      matchStatus: only ? "REVIEW_REQUIRED" : "UNMATCHED",
+    };
   }
 
   if (!best) {

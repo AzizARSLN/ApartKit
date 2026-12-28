@@ -32,8 +32,9 @@ export function normalizeDescription(input: string | null | undefined): string {
 
 export function buildBankFingerprint(input: FingerprintInput): string {
   if (input.bankReference && input.bankReference.trim() !== "") {
+    // Havale ile masrafı aynı dekont numarasını taşır; tutar ve yön ikisini ayırır.
     return createHash("sha256")
-      .update(`REF|${input.bankAccountId}|${input.bankReference.trim()}`)
+      .update(`REF|${input.bankAccountId}|${input.bankReference.trim()}|${input.direction}|${input.amount}`)
       .digest("hex");
   }
 

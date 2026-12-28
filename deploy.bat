@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-title ApartKit Deploy -> 187.124.7.247:87
+title ApartKit Deploy - 187.124.7.247:8087
 cd /d "%~dp0"
 
 set "SERVER_HOST=187.124.7.247"
@@ -19,7 +19,7 @@ echo.
 
 echo [1/4] Proje paketi hazirlaniyor...
 if exist "%ARCHIVE%" del /f /q "%ARCHIVE%"
-tar --exclude=".git" --exclude="node_modules" --exclude="dist" --exclude=".env" --exclude="backend/.env" --exclude="data" --exclude="uploads" --exclude="deploy.bat" --exclude="start.bat" --exclude="start-backend.bat" -czf "%ARCHIVE%" .
+tar --exclude="./mobile" --exclude=".git" --exclude="node_modules" --exclude="dist" --exclude=".env" --exclude="backend/.env" --exclude="data" --exclude="uploads" --exclude="deploy.bat" --exclude="start.bat" --exclude="start-backend.bat" -czf "%ARCHIVE%" .
 if errorlevel 1 (
     echo [HATA] Arsiv olusturulamadi.
     pause

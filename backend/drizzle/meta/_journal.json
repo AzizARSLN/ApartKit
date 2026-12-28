@@ -85,6 +85,13 @@
       "when": 1757500000000,
       "tag": "0011_expense_title_doc",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1757600000000,
+      "tag": "0012_resident_app",
+      "breakpoints": true
     }
   ]
 }

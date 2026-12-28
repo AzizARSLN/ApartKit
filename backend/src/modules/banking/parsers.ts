@@ -1,4 +1,5 @@
 import * as XLSX from "xlsx";
+import { normalizeDescription } from "./fingerprint.js";
 
 export type NormalizedBankTransaction = {
   transactionDate: string;
@@ -198,7 +199,10 @@ export function parseSignedAmount(raw: string): { amount: string; negative: bool
     s = s.slice(1);
   }
 
-  if (s.includes(",") && s.includes(".")) {
+  if (/^\d{1,3}([.,]\d{3})+$/.test(s)) {
+    // Kuruşsuz binlik yazım: 2.500 veya 2,500
+    s = s.replace(/[.,]/g, "");
+  } else if (s.includes(",") && s.includes(".")) {
     if (s.lastIndexOf(",") > s.lastIndexOf(".")) {
       s = s.replace(/\./g, "").replace(",", ".");
     } else {
@@ -229,6 +233,30 @@ function normalizeIban(raw: string): string | null {
   const cleaned = raw.replace(/\s+/g, "").toUpperCase();
   if (!cleaned) return null;
   return cleaned;
+}
+
+const NOT_A_NAME = new Set(
+  (
+    "AIDAT AIDATI YAKIT EK ODEME ODEMESI UCRET UCRETI BEDELI BORC DAIRE DAIRESI DAIRENIN NO NOLU NUMARA NUMARALI D DN BLOK " +
+    "KAT SITE SITESI APARTMAN APARTMANI DORUK DORUKPARK PARK GIDER PARASI BANKA SN HAVALE EFT FAST AYI YILI VE " +
+    "OCAK SUBAT MART NISAN MAYIS HAZIRAN TEMMUZ AGUSTOS EYLUL EKIM KASIM ARALIK"
+  ).split(" "),
+);
+
+/** Banka, gönderenin adını açıklamanın başına büyük harfle yazar; ardından gönderenin kendi notu gelir. */
+export function extractPayerName(description: string | null): string | null {
+  if (!description) return null;
+  const words = description.replace(/^\s*SN\s*:\s*\d+\s*/i, "").split(/\s+/);
+  const name: string[] = [];
+  const seen = new Set<string>();
+  for (const word of words) {
+    const key = normalizeDescription(word);
+    if (!/^[\p{Lu}.'-]+$/u.test(word) || !key || NOT_A_NAME.has(key) || seen.has(key) || name.length === 5) break;
+    if (name.length >= 2 && word.includes(".")) break;
+    seen.add(key);
+    name.push(word);
+  }
+  return name.length >= 2 ? name.join(" ") : null;
 }
 
 function rowToTransaction(
@@ -268,7 +296,8 @@ function rowToTransaction(
   if (!amount || !direction) return null;
 
   const description = cell(row, cols.description) || null;
-  const senderName = cell(row, cols.senderName) || null;
+  const senderName =
+    cell(row, cols.senderName) || (direction === "IN" ? extractPayerName(description) : null);
   const senderIban = normalizeIban(cell(row, cols.senderIban));
   const bankReference = cell(row, cols.bankReference) || null;
   const operationType = cell(row, cols.operationType) || null;

@@ -98,6 +98,11 @@ export function money(value: string | number | Money): Money {
   return m;
 }
 
+/** Alacak (eksi bakiye) taşıyabilen kayıtlar için; money() eksi tutarı reddeder. */
+export function signedMoney(value: string): Money {
+  return value.startsWith("-") ? Money.zero().minus(Money.from(value.slice(1))) : Money.from(value);
+}
+
 export function moneyToString(value: Money): string {
   return value.toFixed();
 }
