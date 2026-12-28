@@ -893,6 +893,119 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
     },
   );
 
+  // POST /parking/assignments/:id/move — başka yere taşı; yer doluysa iki araç yer değiştirir
+  app.post(
+    "/parking/assignments/:id/move",
+    { preHandler: [authenticate, requirePermission(Permission.SITE_WRITE)] },
+    async (request) => {
+      const tenantId = getTenantId(request);
+      const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+      const body = z
+        .object({
+          spotId: z.coerce.number().int().positive(),
+          /** Ekranda görülen karşı araç; o arada değiştiyse işlem yapılmaz. */
+          swapWithId: z.coerce.number().int().positive().nullable().default(null),
+        })
+        .parse(request.body);
+
+      return db.transaction(async (tx) => {
+        const own = and(eq(parkingAssignments.id, id), eq(parkingAssignments.tenantId, tenantId));
+        const [found] = await tx.select().from(parkingAssignments).where(own).limit(1);
+        if (!found || (request.activeSiteId && found.siteId !== request.activeSiteId)) {
+          throw new AppError("ASSIGNMENT_NOT_FOUND", "Tahsis kaydı bulunamadı.", 404);
+        }
+        await lockSiteParking(tx, found.siteId);
+        const [car] = await tx.select().from(parkingAssignments).where(own).limit(1);
+        if (!car) throw new AppError("ASSIGNMENT_NOT_FOUND", "Tahsis kaydı bulunamadı.", 404);
+        const [target] = await tx
+          .select()
+          .from(parkingSpots)
+          .where(
+            and(
+              eq(parkingSpots.id, body.spotId),
+              eq(parkingSpots.tenantId, tenantId),
+              eq(parkingSpots.siteId, car.siteId),
+            ),
+          )
+          .limit(1);
+        if (!target) throw new AppError("SPOT_NOT_FOUND", "Park yeri bulunamadı.", 404);
+        if (target.id === car.spotId) throw new AppError("SAME_SPOT", "Araç zaten bu yerde.", 400);
+        const [other] = await tx
+          .select()
+          .from(parkingAssignments)
+          .where(
+            and(
+              eq(parkingAssignments.siteId, car.siteId),
+              eq(parkingAssignments.termYear, car.termYear),
+              eq(parkingAssignments.spotId, target.id),
+            ),
+          )
+          .limit(1);
+        if ((other?.id ?? null) !== body.swapWithId) {
+          throw new AppError("SPOT_CHANGED", `${target.spotNo} yerinin durumu değişti. Listeyi yenileyip tekrar deneyin.`, 409);
+        }
+        if (!other && target.status !== "ACTIVE") {
+          throw new AppError("SPOT_NOT_ACTIVE", `${target.spotNo} kullanıma kapalı. Önce durumunu "Aktif" yapın.`, 409);
+        }
+
+        // Yıl içinde bir yer tek kayıtta durabildiği için dolu yerde kayıtların içeriği yer değiştirir.
+        const contents = (row: typeof car) => ({
+          unitId: row.unitId,
+          requestId: row.requestId,
+          vehicleType: row.vehicleType,
+          plate: row.plate,
+          vehicleModel: row.vehicleModel,
+          previousArea: row.previousArea,
+          rotationAction: "MANUAL",
+          note: null,
+        });
+        if (other) {
+          await tx.update(parkingAssignments).set(contents(car)).where(eq(parkingAssignments.id, other.id));
+          await tx.update(parkingAssignments).set(contents(other)).where(eq(parkingAssignments.id, car.id));
+        } else {
+          await tx
+            .update(parkingAssignments)
+            .set({ spotId: target.id, rotationAction: "MANUAL", note: null })
+            .where(eq(parkingAssignments.id, car.id));
+        }
+
+        // Talep istediği alana girdiyse karşılanmış, girmediyse yedekte sayılır.
+        const areaOf = async (spotId: number) => {
+          const [row] = await tx
+            .select({ area: parkingZones.zoneType })
+            .from(parkingSpots)
+            .innerJoin(parkingZones, eq(parkingZones.id, parkingSpots.zoneId))
+            .where(eq(parkingSpots.id, spotId));
+          return row!.area;
+        };
+        const moved = [{ requestId: car.requestId, spotId: target.id }];
+        if (other) moved.push({ requestId: other.requestId, spotId: car.spotId });
+        for (const m of moved) {
+          if (!m.requestId) continue;
+          const area = await areaOf(m.spotId);
+          await tx
+            .update(parkingRequests)
+            .set({
+              assignedSpotId: m.spotId,
+              status: sql`CASE WHEN ${parkingRequests.requestedArea} = ${area} THEN 'APPROVED' ELSE 'WAITLIST' END`,
+            })
+            .where(and(eq(parkingRequests.id, m.requestId), eq(parkingRequests.tenantId, tenantId)));
+        }
+        await writeAudit(tx, {
+          tenantId,
+          siteId: car.siteId,
+          ...auditMeta(request),
+          action: other ? "PARKING_SWAP" : "PARKING_MOVE",
+          entityType: "parking_assignment",
+          entityId: car.id,
+          oldData: { car, other: other ?? null },
+          newData: { spotId: target.id, spotNo: target.spotNo },
+        });
+        return { ok: true, swapped: !!other };
+      });
+    },
+  );
+
   // DELETE /parking/assignments/:id — release spot
   app.delete(
     "/parking/assignments/:id",
@@ -926,9 +1039,11 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
     siteId: number;
     termYear: number;
     startUnitNo: string;
-    includeOpenHolders: boolean;
+    outUnitNo?: string;
+    swapCount?: number | null;
   }) {
-    const { tenantId, siteId, termYear, startUnitNo, includeOpenHolders } = params;
+    const { tenantId, siteId, termYear, startUnitNo } = params;
+    const outUnitNo = params.outUnitNo ?? startUnitNo;
 
     const spotRows = await executor
       .select({
@@ -946,8 +1061,10 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
       .select({ id: units.id, unitNo: units.unitNo })
       .from(units)
       .where(and(eq(units.tenantId, tenantId), eq(units.siteId, siteId)));
-    if (!unitRows.some((u) => u.unitNo.toLocaleLowerCase("tr") === startUnitNo.toLocaleLowerCase("tr"))) {
-      throw new AppError("START_UNIT_NOT_FOUND", `Daire ${startUnitNo} bu sitede yok. Listeden bir daire seçin.`, 400);
+    for (const no of [startUnitNo, outUnitNo]) {
+      if (!unitRows.some((u) => u.unitNo.toLocaleLowerCase("tr") === no.toLocaleLowerCase("tr"))) {
+        throw new AppError("START_UNIT_NOT_FOUND", `Daire ${no} bu sitede yok. Listeden bir daire seçin.`, 400);
+      }
     }
     const prevRows = await executor
       .select({
@@ -1018,7 +1135,8 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
 
     return computeParkingRotation({
       startUnitNo,
-      includeOpenHolders,
+      outUnitNo,
+      swapCount: params.swapCount,
       spots: activeSpots,
       units: unitRows,
       previousAssignments: prevRows.map((p) => ({
@@ -1032,6 +1150,7 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
         plate: r.plate,
         vehicleModel: r.vehicleModel,
         currentArea: r.currentArea as "COVERED" | "OPEN" | "NONE",
+        currentSpotId: r.currentSpotId,
         requestedArea: r.requestedArea as ParkingArea,
         requestDate: r.requestDate.toISOString(),
         priority: r.priority as "NORMAL" | "DISABLED",
@@ -1055,7 +1174,8 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           siteId: z.coerce.number().int().positive().optional(),
           termYear: z.coerce.number().int().min(2000).max(2100),
           startUnitNo: z.string().trim().min(1).max(32),
-          includeOpenHolders: z.boolean().default(false),
+          outUnitNo: z.string().trim().min(1).max(32).optional(),
+          swapCount: z.coerce.number().int().min(0).max(999).nullable().default(null),
         })
         .parse(request.body);
       const siteId = await resolveSiteId(tenantId, request.activeSiteId ?? body.siteId);
@@ -1064,7 +1184,8 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
         siteId,
         termYear: body.termYear,
         startUnitNo: body.startUnitNo,
-        includeOpenHolders: body.includeOpenHolders,
+        outUnitNo: body.outUnitNo,
+        swapCount: body.swapCount,
       });
       return { siteId, termYear: body.termYear, ...result };
     },
@@ -1081,7 +1202,8 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           siteId: z.coerce.number().int().positive().optional(),
           termYear: z.coerce.number().int().min(2000).max(2100),
           startUnitNo: z.string().trim().min(1).max(32),
-          includeOpenHolders: z.boolean().default(false),
+          outUnitNo: z.string().trim().min(1).max(32).optional(),
+          swapCount: z.coerce.number().int().min(0).max(999).nullable().default(null),
           title: z.string().trim().min(2).max(200).optional(),
           decisionNo: z.string().trim().max(32).optional(),
           decisionDate: DateInputSchema.optional(),
@@ -1117,7 +1239,8 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
           siteId,
           termYear: body.termYear,
           startUnitNo: body.startUnitNo,
-          includeOpenHolders: body.includeOpenHolders,
+          outUnitNo: body.outUnitNo,
+          swapCount: body.swapCount,
         });
 
         const title = body.title ?? `${body.termYear} Yılı Otopark Rotasyon Planı`;
@@ -1128,6 +1251,8 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
             .set({
               title,
               startUnitNo: body.startUnitNo,
+              outUnitNo: preview.outUnitNo,
+              swapCount: body.swapCount,
               decisionNo: body.decisionNo ?? existingPlan.decisionNo,
               decisionDate: body.decisionDate ?? existingPlan.decisionDate,
               note: body.note ?? existingPlan.note,
@@ -1145,6 +1270,8 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
               termYear: body.termYear,
               title,
               startUnitNo: body.startUnitNo,
+              outUnitNo: preview.outUnitNo,
+              swapCount: body.swapCount,
               decisionNo: body.decisionNo ?? null,
               decisionDate: body.decisionDate ?? null,
               note: body.note ?? null,
@@ -1225,7 +1352,8 @@ export async function parkingRoutes(app: FastifyInstance): Promise<void> {
         newData: {
           termYear: body.termYear,
           startUnitNo: body.startUnitNo,
-          includeOpenHolders: body.includeOpenHolders,
+          outUnitNo: preview.outUnitNo,
+          swapCount: body.swapCount,
           summary: preview.summary,
         },
         ipAddress: request.ip,

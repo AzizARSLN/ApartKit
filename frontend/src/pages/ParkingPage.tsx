@@ -209,7 +209,8 @@ export function ParkingPage() {
               assignments={assigned}
               requests={requestList}
               units={units.data}
-              spotCount={zoneList.reduce((n, z) => n + z.spots.length, 0)}
+              zones={zoneList}
+              onMove={setSpotId}
               onNotice={setNotice}
             />
           ) : null}
@@ -220,6 +221,7 @@ export function ParkingPage() {
               termYear={termYear}
               spot={spot}
               zone={zoneOf}
+              zones={zoneList}
               assignment={bySpot.get(spot.id)}
               assignments={assigned}
               requests={requestList}

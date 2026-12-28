@@ -25,13 +25,14 @@ export type RotationPreviousAssignment = {
 };
 
 export type RotationRequest = {
-  /** Talep vermeden sıraya giren daire için null. */
-  id: number | null;
+  id: number;
   unitId: number;
   vehicleType: string;
   plate: string;
   vehicleModel: string | null;
   currentArea: "COVERED" | "OPEN" | "NONE";
+  /** Formda yazan bugünkü yer; önceki yıl kaydından önce gelir. */
+  currentSpotId?: number | null;
   requestedArea: ParkingArea;
   requestDate: string; // ISO
   priority: "NORMAL" | "DISABLED";
@@ -76,10 +77,21 @@ export type WaitlistedRequest = {
   reason: string;
 };
 
+/** Talep veren dairenin bu yıl istemediği eski yeri. */
+export type ReleasedSpot = {
+  unitId: number;
+  unitNo: string;
+  spotId: number;
+  spotNo: string;
+  area: ParkingArea;
+};
+
 export type RotationPlanResult = {
   startUnitNo: string;
+  outUnitNo: string;
   assignments: PlannedAssignment[];
   waitlist: WaitlistedRequest[];
+  released: ReleasedSpot[];
   summary: {
     coveredTotal: number;
     coveredAssigned: number;
@@ -130,29 +142,73 @@ export function spotSuits(spotType: SpotType, vehicleType: string, priority: "NO
   return true;
 }
 
+type OwnSpot = { spotId: number; area: ParkingArea };
+
+/** Dağıtımın birimi: bir araç ve bugünkü yeri. */
+type Car = {
+  unitId: number;
+  request: RotationRequest | null;
+  prev: RotationPreviousAssignment | undefined;
+  own: OwnSpot | null;
+  was: ParkingArea | "NONE";
+  wants: ParkingArea;
+  vehicleType: string;
+  priority: "NORMAL" | "DISABLED";
+};
+
+/** Dairenin taleplerini önceki yıl yerleriyle eşler: yer no, plaka, alan, sonra kalan yer. */
+function matchPrevious(
+  requests: RotationRequest[],
+  previous: RotationPreviousAssignment[],
+): { byRequest: Map<number, RotationPreviousAssignment>; rest: RotationPreviousAssignment[] } {
+  const rest = [...previous];
+  const byRequest = new Map<number, RotationPreviousAssignment>();
+  const key = (plate: string | null) => (plate ?? "").replace(/\s+/g, "").toUpperCase();
+  const pass = (fits: (r: RotationRequest, p: RotationPreviousAssignment) => boolean) => {
+    for (const req of requests) {
+      if (byRequest.has(req.id)) continue;
+      const i = rest.findIndex((p) => fits(req, p));
+      if (i >= 0) byRequest.set(req.id, rest.splice(i, 1)[0]!);
+    }
+  };
+  pass((r, p) => r.currentSpotId === p.spotId);
+  pass((r, p) => key(p.plate) !== "" && key(r.plate) === key(p.plate));
+  pass((r, p) => !r.currentSpotId && r.currentArea === p.area);
+  pass((r) => !r.currentSpotId && r.currentArea === "NONE");
+  return { byRequest, rest };
+}
+
+/**
+ * Yıllık dağıtım. Herkes bugünkü yerinde başlar; sonra
+ *  1) açık isteyenler kapalıdan çıkar,
+ *  2) boş kapalı yerler, açıkta olup kapalı isteyenlere `startUnitNo` dairesinden başlayarak verilir,
+ *  3) boş yer kalmayınca `outUnitNo` dairesinden başlayarak en çok `swapCount` araç dışarı çıkar,
+ *     yerine sıradaki girer; ikisi yer değiştirir.
+ * Talep vermeyen daire yerinde kalır. Aynı daire ikinci kapalı yer için kimseyi dışarı çıkarmaz.
+ */
 export function computeParkingRotation(params: {
   startUnitNo: string;
+  /** Dışarı çıkma sırasının ilk dairesi; verilmezse startUnitNo. */
+  outUnitNo?: string;
+  /** Kaç araç sırayla dışarı çıkar; null ise kapalı isteyen herkes için. */
+  swapCount?: number | null;
   spots: RotationSpot[];
   units: RotationUnit[];
   previousAssignments: RotationPreviousAssignment[];
   requests: RotationRequest[];
   pinned?: RotationPinned[];
-  /** Açıktaki daireler talep vermeden de kapalı sırasına girer. */
-  includeOpenHolders?: boolean;
 }): RotationPlanResult {
-  const { startUnitNo, spots, units, previousAssignments, requests, pinned = [], includeOpenHolders = false } = params;
-  const unitMap = new Map(units.map((u) => [u.id, u]));
-  const unitNoOf = (id: number) => unitMap.get(id)?.unitNo ?? String(id);
-  const byRotation = (a: { unitId: number }, b: { unitId: number }) =>
-    compareByRotation(unitNoOf(a.unitId), unitNoOf(b.unitId), startUnitNo);
+  const { startUnitNo, spots, units, previousAssignments, requests, pinned = [] } = params;
+  const outUnitNo = params.outUnitNo ?? startUnitNo;
+  const swapLimit = params.swapCount ?? Number.POSITIVE_INFINITY;
+  const unitNos = new Map(units.map((u) => [u.id, u.unitNo]));
+  const unitNoOf = (id: number) => unitNos.get(id) ?? String(id);
+  const from = (start: string) => (a: { unitId: number }, b: { unitId: number }) =>
+    compareByRotation(unitNoOf(a.unitId), unitNoOf(b.unitId), start);
 
-  const coveredSpots = spots.filter((s) => s.zoneType === "COVERED").sort(compareSpots);
-  const openSpots = spots.filter((s) => s.zoneType === "OPEN").sort(compareSpots);
-  const pinnedSpotIds = new Set(pinned.map((p) => p.spotId));
-  const free: Record<ParkingArea, Map<number, RotationSpot>> = {
-    COVERED: new Map(coveredSpots.filter((s) => !pinnedSpotIds.has(s.id)).map((s) => [s.id, s])),
-    OPEN: new Map(openSpots.filter((s) => !pinnedSpotIds.has(s.id)).map((s) => [s.id, s])),
-  };
+  const spotById = new Map(spots.map((s) => [s.id, s]));
+  const free = new Set(spots.map((s) => s.id));
+  for (const p of pinned) free.delete(p.spotId);
 
   const assignments: PlannedAssignment[] = pinned.map((p) => ({
     spotId: p.spotId,
@@ -169,407 +225,253 @@ export function computeParkingRotation(params: {
     note: p.note ?? "Elle tahsis",
   }));
   const waitlist: WaitlistedRequest[] = [];
-  const assignedUnitIds = new Set(pinned.map((p) => p.unitId));
+  const released: ReleasedSpot[] = [];
 
-  // Dairenin asıl yeri tektir (kapalı öncelikli); kalanları ek araç yeridir
-  const prevByUnit = new Map<number, RotationPreviousAssignment>();
-  for (const prev of previousAssignments) {
-    const existing = prevByUnit.get(prev.unitId);
-    if (!existing || (existing.area !== "COVERED" && prev.area === "COVERED")) {
-      prevByUnit.set(prev.unitId, prev);
+  // Araç listesi: talep varsa talepler, yoksa önceki yılın kayıtları
+  const cars: Car[] = [];
+  const pinnedRequestIds = new Set(pinned.map((p) => p.requestId));
+  const heldLastYear = new Set(previousAssignments.map((p) => p.spotId));
+  const unitIds = new Set([...previousAssignments, ...requests].map((x) => x.unitId));
+  for (const unitId of unitIds) {
+    const previous = previousAssignments.filter((p) => p.unitId === unitId);
+    const asked = requests
+      .filter((r) => r.unitId === unitId)
+      .sort((a, b) => a.requestDate.localeCompare(b.requestDate) || a.id - b.id);
+    if (asked.length === 0) {
+      const rest = [...previous];
+      for (const pin of pinned.filter((p) => p.unitId === unitId)) {
+        const same = rest.findIndex((p) => p.area === pin.previousArea);
+        rest.splice(Math.max(0, same), 1);
+      }
+      for (const prev of rest) {
+        cars.push({
+          unitId, request: null, prev, own: prev, was: prev.area, wants: prev.area,
+          vehicleType: prev.vehicleType, priority: "NORMAL",
+        });
+      }
+      continue;
     }
-  }
-
-  const extraPrev = previousAssignments.filter((p) => prevByUnit.get(p.unitId) !== p);
-  /** Ek araç yerleri en sona kadar sahibine saklanır, gerekirse başkasına verilir. */
-  const extraHolder = new Map(extraPrev.map((p) => [p.spotId, p.unitId]));
-
-  // Engelli önceliği, ardından rotasyon sırası, aynı dairede en eski talep
-  const sortedRequests = [...requests].sort((a, b) => {
-    if (a.priority !== b.priority) return a.priority === "DISABLED" ? -1 : 1;
-    return byRotation(a, b) || a.requestDate.localeCompare(b.requestDate);
-  });
-
-  // Önce her daireye bir yer verilir; dairenin ilk talebi esas alınır.
-  const reqByUnit = new Map<number, RotationRequest>();
-  for (const req of sortedRequests) {
-    if (!reqByUnit.has(req.unitId)) reqByUnit.set(req.unitId, req);
-  }
-  const unitsWithRequest = new Set(reqByUnit.keys());
-  if (includeOpenHolders) {
-    for (const prev of prevByUnit.values()) {
-      if (prev.area !== "OPEN" || reqByUnit.has(prev.unitId)) continue;
-      reqByUnit.set(prev.unitId, {
-        id: null,
-        unitId: prev.unitId,
-        vehicleType: prev.vehicleType,
-        plate: prev.plate ?? "",
-        vehicleModel: prev.vehicleModel,
-        currentArea: "OPEN",
-        requestedArea: "COVERED",
-        requestDate: "",
-        priority: "NORMAL",
+    const { byRequest, rest } = matchPrevious(asked, previous);
+    for (const request of asked) {
+      if (pinnedRequestIds.has(request.id)) continue;
+      const prev = byRequest.get(request.id);
+      const written = request.currentSpotId ? spotById.get(request.currentSpotId) : undefined;
+      const own: OwnSpot | null =
+        prev ?? (written && !heldLastYear.has(written.id) ? { spotId: written.id, area: written.zoneType } : null);
+      cars.push({
+        unitId, request, prev, own, was: own?.area ?? request.currentArea, wants: request.requestedArea,
+        vehicleType: request.vehicleType, priority: request.priority,
       });
     }
-  }
-  const mainRequests = [...reqByUnit.values()].sort((a, b) => {
-    if (a.priority !== b.priority) return a.priority === "DISABLED" ? -1 : 1;
-    return byRotation(a, b);
-  });
-
-  /** Önceki yılın sahibi hâlâ yerleşmemişse o yer "tutulu" sayılır. */
-  const holderOf = (spotId: number): RotationPreviousAssignment | undefined =>
-    [...prevByUnit.values()].find((p) => p.spotId === spotId && !assignedUnitIds.has(p.unitId));
-
-  const take = (
-    area: ParkingArea,
-    who: { unitId: number; vehicleType: string; priority: "NORMAL" | "DISABLED" },
-    options: { own?: number | null; prefer?: number | null; allowHeld: boolean },
-  ): RotationSpot | null => {
-    const pool = free[area];
-    const ownExtra = extraPrev.find((p) => p.unitId === who.unitId && pool.has(p.spotId))?.spotId;
-    const own = pool.get(options.own ?? -1) ?? pool.get(ownExtra ?? -1);
-    if (own) {
-      pool.delete(own.id);
-      return own;
+    const pinnedHere = new Set(pinned.map((p) => p.spotId));
+    for (const p of rest) {
+      const spot = spotById.get(p.spotId);
+      if (spot && !pinnedHere.has(spot.id)) {
+        released.push({ unitId, unitNo: unitNoOf(unitId), spotId: spot.id, spotNo: spot.spotNo, area: p.area });
+      }
     }
-    const suitable = [...pool.values()].filter((s) => spotSuits(s.spotType, who.vehicleType, who.priority));
-    // Önce araca özel yer, sonra standart
-    const ordered = [
-      ...suitable.filter((s) => s.spotType !== "STANDARD"),
-      ...suitable.filter((s) => s.spotType === "STANDARD"),
-    ];
-    const isHeld = (s: RotationSpot) => {
-      const holder = holderOf(s.id);
-      return holder !== undefined && holder.unitId !== who.unitId;
-    };
-    const notHeld = ordered.filter((s) => !isHeld(s));
-    const pick =
-      notHeld.find((s) => s.id === options.prefer) ??
-      notHeld.find((s) => !extraHolder.has(s.id)) ??
-      notHeld[0] ??
-      (options.allowHeld ? ordered[0] : undefined);
-    if (!pick) return null;
-    pool.delete(pick.id);
-    return pick;
-  };
+  }
+  // Aynı yeri iki araç sahiplenmesin
+  const claimed = new Set<number>();
+  for (const car of cars) {
+    if (!car.own) continue;
+    if (!free.has(car.own.spotId) || claimed.has(car.own.spotId)) car.own = null;
+    else claimed.add(car.own.spotId);
+  }
 
-  const assign = (p: {
-    spot: RotationSpot;
-    unitId: number;
-    request: RotationRequest | null;
-    prev: RotationPreviousAssignment | undefined;
-    action: RotationAction;
-    note: string;
-  }) => {
-    assignedUnitIds.add(p.unitId);
+  const done = new Set<Car>();
+  const place = (car: Car, spotId: number, action: RotationAction, note: string) => {
+    const spot = spotById.get(spotId)!;
+    free.delete(spotId);
+    if (car.own) claimed.delete(car.own.spotId);
+    done.add(car);
     assignments.push({
-      spotId: p.spot.id,
-      spotNo: p.spot.spotNo,
-      area: p.spot.zoneType,
-      unitId: p.unitId,
-      unitNo: unitNoOf(p.unitId),
-      requestId: p.request?.id ?? null,
-      vehicleType: p.request?.vehicleType ?? p.prev?.vehicleType ?? "AUTOMOBILE",
-      plate: p.request?.plate || p.prev?.plate || null,
-      vehicleModel: p.request?.vehicleModel ?? p.prev?.vehicleModel ?? null,
-      previousArea: p.prev?.area ?? p.request?.currentArea ?? "NONE",
-      rotationAction: p.action,
-      note: p.note,
+      spotId,
+      spotNo: spot.spotNo,
+      area: spot.zoneType,
+      unitId: car.unitId,
+      unitNo: unitNoOf(car.unitId),
+      requestId: car.request?.id ?? null,
+      vehicleType: car.vehicleType,
+      plate: car.request?.plate || car.prev?.plate || null,
+      vehicleModel: car.request?.vehicleModel ?? car.prev?.vehicleModel ?? null,
+      previousArea: car.was,
+      rotationAction: action,
+      note,
     });
   };
-
-  const putOnWaitlist = (
-    unitId: number,
-    request: RotationRequest | null,
-    requestedArea: ParkingArea,
-    reason: string,
-  ) => {
+  const wait = (car: Car, area: ParkingArea, reason: string) =>
     waitlist.push({
-      requestId: request?.id ?? null,
-      unitId,
-      unitNo: unitNoOf(unitId),
-      requestedArea,
-      plate: request?.plate || prevByUnit.get(unitId)?.plate || "",
+      requestId: car.request?.id ?? null,
+      unitId: car.unitId,
+      unitNo: unitNoOf(car.unitId),
+      requestedArea: area,
+      plate: car.request?.plate || car.prev?.plate || "",
       reason,
     });
+  /** Sahibi olmayan uygun yer; araca özel yer önce gelir. */
+  const vacant = (area: ParkingArea, car: Car): RotationSpot | undefined => {
+    const fits = [...free]
+      .filter((id) => !claimed.has(id))
+      .map((id) => spotById.get(id)!)
+      .filter((s) => s.zoneType === area && spotSuits(s.spotType, car.vehicleType, car.priority))
+      .sort(compareSpots);
+    return fits.find((s) => s.spotType !== "STANDARD") ?? fits[0];
   };
+  const insideCount = (unitId: number) =>
+    assignments.filter((a) => a.unitId === unitId && a.area === "COVERED").length +
+    cars.filter((c) => c.unitId === unitId && !done.has(c) && c.wants === "COVERED" && c.own?.area === "COVERED").length;
 
-  const profile = (unitId: number) => {
-    const req = reqByUnit.get(unitId);
-    return {
-      unitId,
-      vehicleType: req?.vehicleType ?? prevByUnit.get(unitId)?.vehicleType ?? "AUTOMOBILE",
-      priority: req?.priority ?? ("NORMAL" as const),
-    };
-  };
-
-  // 1) Engelli önceliği
-  for (const req of mainRequests) {
-    if (req.priority !== "DISABLED" || assignedUnitIds.has(req.unitId)) continue;
-    const prev = prevByUnit.get(req.unitId);
-    const spot = take(req.requestedArea, req, {
-      own: prev?.area === req.requestedArea ? prev.spotId : null,
-      allowHeld: true,
-    });
-    if (!spot) continue;
-    const prevArea = prev?.area ?? req.currentArea;
-    const action: RotationAction =
-      prevArea === spot.zoneType
-        ? "KEPT"
-        : prevArea === "NONE"
-          ? "NEW"
-          : spot.zoneType === "COVERED"
-            ? "MOVED_IN"
-            : "MOVED_OUT";
-    assign({ spot, unitId: req.unitId, request: req, prev, action, note: "Engelli önceliği" });
+  // 1) Açık isteyenler kapalıdan çıkar; açıkta yer yoksa girecek araçla yer değiştirmeyi bekler
+  const leaving: Car[] = [];
+  for (const car of cars.filter((c) => c.wants === "OPEN" && c.own?.area === "COVERED").sort(from(outUnitNo))) {
+    const spot = vacant("OPEN", car);
+    if (spot) place(car, spot.id, "MOVED_OUT", "Açık otopark talebi");
+    else leaving.push(car);
   }
 
-  // 2) Önceki yıl kapalıda olanlar: açık isteyenler çıkar, yeri kalmayanlar açığa geçer
-  const toMoveOut: Array<{ prev: RotationPreviousAssignment; reason: string; swapSpotId?: number }> = [];
-  let holders: RotationPreviousAssignment[] = [];
-  for (const prev of [...prevByUnit.values()].filter((p) => p.area === "COVERED").sort(byRotation)) {
-    if (assignedUnitIds.has(prev.unitId)) continue;
-    if (reqByUnit.get(prev.unitId)?.requestedArea === "OPEN") {
-      toMoveOut.push({ prev, reason: "Açık otopark talebi" });
-    } else if (!free.COVERED.has(prev.spotId)) {
-      const spot = take("COVERED", profile(prev.unitId), { allowHeld: false });
-      if (spot) {
-        assign({
-          spot,
-          unitId: prev.unitId,
-          request: reqByUnit.get(prev.unitId) ?? null,
-          prev,
-          action: "KEPT",
-          note: "Kapalıda devam, yer numarası değişti",
-        });
-      } else {
-        toMoveOut.push({ prev, reason: "Önceki yeri kullanılamıyor" });
-      }
-    } else {
-      holders.push(prev);
-    }
-  }
-  const leaving = new Set(toMoveOut.map((m) => m.prev.unitId));
-
-  // 3) Kapalı isteyenler: önce boş yer, yoksa başlangıç dairesinden itibaren sıradaki yer boşalır
-  const incoming = mainRequests.filter(
-    (req) =>
-      !assignedUnitIds.has(req.unitId) &&
-      req.requestedArea === "COVERED" &&
-      prevByUnit.get(req.unitId)?.area !== "COVERED",
-  );
-  const heldByStaying = () => new Set(holders.map((h) => h.spotId));
-  const notPlaced: RotationRequest[] = [];
-  for (const req of incoming) {
-    const prev = prevByUnit.get(req.unitId);
-    const staying = heldByStaying();
-    const suits = (s: RotationSpot) => spotSuits(s.spotType, req.vehicleType, req.priority);
-    const empty = [...free.COVERED.values()].filter((s) => !staying.has(s.id) && suits(s));
-    let spot: RotationSpot | undefined = empty.find((s) => s.spotType !== "STANDARD") ?? empty[0];
-    if (!spot) {
-      const out = holders.find((h) => suits(free.COVERED.get(h.spotId)!));
-      if (out) {
-        holders = holders.filter((h) => h !== out);
-        leaving.add(out.unitId);
-        toMoveOut.push({
-          prev: out,
-          reason: prev?.area === "OPEN"
-            ? `Yıllık rotasyon, Daire ${unitNoOf(req.unitId)} ile değişti`
-            : `Yıllık rotasyon (${startUnitNo} nolu daireden başlayan sıra)`,
-          swapSpotId: prev?.area === "OPEN" ? prev.spotId : undefined,
-        });
-        spot = free.COVERED.get(out.spotId);
-      }
-    }
-    if (!spot) {
-      notPlaced.push(req);
-      continue;
-    }
-    free.COVERED.delete(spot.id);
-    assign({
-      spot,
-      unitId: req.unitId,
-      request: req,
-      prev,
-      action: prev?.area === "OPEN" ? "MOVED_IN" : "NEW",
-      note: prev?.area === "OPEN" ? "Açık → Kapalı rotasyon" : "Yeni kapalı tahsis",
-    });
+  // 2) Kapalıda olduğunu yazan ama yer numarası bilinmeyen araçlar boş kapalı yerlere
+  const byTurn = (a: Car, b: Car) =>
+    Number(b.priority === "DISABLED") - Number(a.priority === "DISABLED") ||
+    from(startUnitNo)(a, b) ||
+    (a.request?.requestDate ?? "").localeCompare(b.request?.requestDate ?? "") ||
+    (a.request?.id ?? 0) - (b.request?.id ?? 0);
+  const waitingInside = cars.filter((c) => c.wants === "COVERED" && !c.own && c.was === "COVERED").sort(byTurn);
+  for (const car of waitingInside) {
+    const spot = vacant("COVERED", car);
+    if (spot) place(car, spot.id, "KEPT", car.prev ? "Kapalıda devam, yer numarası değişti" : "Kapalıda devam");
   }
 
-  // 4) Rotasyona girmeyenler kapalıda aynı yerinde kalır
-  for (const prev of holders) {
-    const spot = free.COVERED.get(prev.spotId);
-    if (!spot) continue;
-    free.COVERED.delete(spot.id);
-    assign({
-      spot,
-      unitId: prev.unitId,
-      request: reqByUnit.get(prev.unitId) ?? null,
-      prev,
-      action: "KEPT",
-      note: "Kapalıda devam",
-    });
-  }
-
-  // 5) Kapalıda yer bulamayanlara açık yer, talepleri yedekte
-  for (const req of notPlaced) {
-    const prev = prevByUnit.get(req.unitId);
-    const spot = take("OPEN", req, { own: prev?.area === "OPEN" ? prev.spotId : null, allowHeld: false });
-    if (spot) {
-      assign({
-        spot,
-        unitId: req.unitId,
-        request: req,
-        prev,
-        action: prev?.area === "OPEN" ? "KEPT" : "NEW",
-        note: "Kapalı dolu olduğu için açık tahsis edildi (yedekte)",
-      });
-    }
-    putOnWaitlist(
-      req.unitId,
-      req,
-      "COVERED",
-      spot ? "Kapalıda uygun yer kalmadı, açık yer verildi" : "Kapalıda ve açıkta uygun yer kalmadı",
+  // 3) Kapalı isteyenler: önce her dairenin ilk aracı, sonra ek araçlar
+  const queue = cars
+    .filter((c) => !done.has(c) && c.wants === "COVERED" && c.own?.area !== "COVERED")
+    .sort(byTurn);
+  const nth = new Map<number, number>();
+  const incoming = queue
+    .map((car) => {
+      const rank = nth.get(car.unitId) ?? insideCount(car.unitId);
+      nth.set(car.unitId, rank + 1);
+      return { car, rank };
+    })
+    .sort(
+      (a, b) =>
+        Number(b.car.priority === "DISABLED") - Number(a.car.priority === "DISABLED") ||
+        a.rank - b.rank ||
+        byTurn(a.car, b.car),
     );
-  }
+  const enter = (car: Car, spotId: number) =>
+    place(
+      car,
+      spotId,
+      car.was === "OPEN" ? "MOVED_IN" : car.was === "COVERED" ? "KEPT" : "NEW",
+      car.was === "OPEN" ? "Sırayla kapalıya girdi" : car.was === "COVERED" ? "Kapalıda devam" : "Yeni kapalı yer",
+    );
 
-  // 6) Kapalıdan çıkanlar açığa
-  for (const { prev, reason, swapSpotId } of toMoveOut) {
-    const req = reqByUnit.get(prev.unitId) ?? null;
-    const spot = take("OPEN", profile(prev.unitId), { prefer: swapSpotId, allowHeld: false });
-    if (spot) {
-      assign({ spot, unitId: prev.unitId, request: req, prev, action: "MOVED_OUT", note: reason });
-      if (req?.requestedArea === "COVERED") {
-        putOnWaitlist(prev.unitId, req, "COVERED", "Rotasyonla açığa alındı, kapalı talebi yedekte");
+  const outOrder = new Map<number, number>();
+  const outQueue = cars
+    .filter((c) => c.wants === "COVERED" && c.own?.area === "COVERED" && c.priority !== "DISABLED")
+    .sort(from(outUnitNo))
+    .map((car) => {
+      const n = outOrder.get(car.unitId) ?? 0;
+      outOrder.set(car.unitId, n + 1);
+      return { car, n };
+    })
+    .sort((a, b) => a.n - b.n)
+    .map((x) => x.car);
+  const needsOpen = () => cars.filter((c) => !done.has(c) && !c.own && c.was === "OPEN" && c.wants === "OPEN").length;
+  let swaps = 0;
+  for (const { car, rank } of incoming) {
+    const empty = vacant("COVERED", car);
+    if (empty) {
+      enter(car, empty.id);
+      continue;
+    }
+    const suits = (out: Car) =>
+      out.unitId !== car.unitId &&
+      spotSuits(spotById.get(out.own!.spotId)!.spotType, car.vehicleType, car.priority);
+    /** Çıkan araç girenin yerine, o olmazsa sahipsiz bir açık yere geçer. */
+    const outside = (out: Car): number | undefined => {
+      const seat = car.own && spotById.get(car.own.spotId);
+      if (seat && spotSuits(seat.spotType, out.vehicleType, out.priority)) return seat.id;
+      const spare = [...free].filter((id) => !claimed.has(id) && spotById.get(id)!.zoneType === "OPEN").length;
+      return spare > needsOpen() ? vacant("OPEN", out)?.id : undefined;
+    };
+    let out = leaving.find((c) => suits(c) && outside(c) !== undefined);
+    if (out) {
+      leaving.splice(leaving.indexOf(out), 1);
+    } else if (rank === 0 && (swaps < swapLimit || car.priority === "DISABLED")) {
+      out = outQueue.find((c) => suits(c) && outside(c) !== undefined);
+      if (out) {
+        outQueue.splice(outQueue.indexOf(out), 1);
+        if (car.priority !== "DISABLED") swaps += 1;
       }
-      continue;
     }
-    const fallback = take("COVERED", profile(prev.unitId), { own: prev.spotId, allowHeld: false });
-    if (fallback) {
-      assign({
-        spot: fallback,
-        unitId: prev.unitId,
-        request: req,
-        prev,
-        action: "KEPT",
-        note: "Açık dolu olduğu için kapalıda kaldı",
-      });
+    if (!out) continue;
+    const seat = out.own!.spotId;
+    const target = outside(out)!;
+    const asked = out.wants === "OPEN";
+    enter(car, seat);
+    place(
+      out,
+      target,
+      "MOVED_OUT",
+      asked ? "Açık otopark talebi" : `Sırayla açığa çıktı, yerine Daire ${unitNoOf(car.unitId)} girdi`,
+    );
+    if (!asked && out.request) wait(out, "COVERED", "Bu yıl sırayla açığa çıktı");
+  }
+
+  // 4) Kalanlar kendi yerinde
+  for (const car of cars) {
+    if (done.has(car) || !car.own) continue;
+    if (car.own.area === "COVERED") {
+      place(car, car.own.spotId, "KEPT", car.wants === "OPEN" ? "Açık dolu olduğu için kapalıda kaldı" : "Kapalıda devam");
+      if (car.wants === "OPEN") wait(car, "OPEN", "Açık otoparkta uygun yer kalmadı");
     } else {
-      putOnWaitlist(prev.unitId, req, "OPEN", "Açık otoparkta uygun yer kalmadı");
+      place(car, car.own.spotId, "KEPT", "Açıkta devam");
+      if (car.wants === "COVERED") wait(car, "COVERED", "Kapalıda yer kalmadı, açıkta sırasını bekliyor");
     }
   }
 
-  // 7) Açık talepleri ve talep vermeden açıkta kalanlar
-  const openRequests = mainRequests.filter((r) => r.requestedArea === "OPEN" && !leaving.has(r.unitId));
-  for (const req of openRequests) {
-    if (assignedUnitIds.has(req.unitId)) continue;
-    const prev = prevByUnit.get(req.unitId);
-    const spot = take("OPEN", req, { own: prev?.area === "OPEN" ? prev.spotId : null, allowHeld: false });
+  // 5) Yeri olmayanlar artan açık yerlere: önce zaten açıkta duranlar, sonra dairenin ilk aracı
+  const placesOf = (unitId: number) => assignments.filter((a) => a.unitId === unitId).length;
+  const homeless = cars.filter((c) => !done.has(c));
+  while (homeless.length > 0) {
+    homeless.sort(
+      (a, b) =>
+        Number(b.priority === "DISABLED") - Number(a.priority === "DISABLED") ||
+        Number(b.was === "OPEN" && b.wants === "OPEN") - Number(a.was === "OPEN" && a.wants === "OPEN") ||
+        placesOf(a.unitId) - placesOf(b.unitId) ||
+        byTurn(a, b),
+    );
+    const car = homeless.shift()!;
+    const spot = vacant("OPEN", car);
     if (spot) {
-      assign({
-        spot,
-        unitId: req.unitId,
-        request: req,
-        prev,
-        action: prev?.area === "OPEN" ? "KEPT" : "NEW",
-        note: prev?.area === "OPEN" ? "Açıkta devam" : "Yeni açık tahsis",
-      });
-    } else {
-      putOnWaitlist(req.unitId, req, "OPEN", "Açık otoparkta uygun yer kalmadı");
+      const action = car.was === "OPEN" ? "KEPT" : car.was === "COVERED" ? "MOVED_OUT" : "NEW";
+      place(car, spot.id, action, car.was === "OPEN" ? "Açıkta devam" : "Yeni açık yer");
     }
-  }
-  for (const prev of [...prevByUnit.values()].filter((p) => p.area === "OPEN").sort(byRotation)) {
-    if (assignedUnitIds.has(prev.unitId) || reqByUnit.has(prev.unitId)) continue;
-    const spot = take("OPEN", profile(prev.unitId), { own: prev.spotId, allowHeld: true });
-    if (spot) {
-      assign({ spot, unitId: prev.unitId, request: null, prev, action: "KEPT", note: "Açıkta devam" });
-    } else {
-      putOnWaitlist(prev.unitId, null, "OPEN", "Önceki yeri kullanılamıyor, açıkta yer kalmadı");
-    }
-  }
-
-  // 8) Ek araçlar: herkes bir yer aldıktan sonra artan yerlere sırayla yerleşir
-  const usedRequestIds = new Set(
-    [...assignments, ...waitlist].flatMap((x) => (x.requestId ? [x.requestId] : [])),
-  );
-  for (const req of sortedRequests) {
-    if (req.id === null || usedRequestIds.has(req.id)) continue;
-    const spot =
-      take(req.requestedArea, req, { allowHeld: false }) ??
-      (req.requestedArea === "COVERED" ? take("OPEN", req, { allowHeld: false }) : null);
-    if (spot) {
-      const own = extraPrev.find((p) => p.spotId === spot.id && p.unitId === req.unitId);
-      assign({
-        spot,
-        unitId: req.unitId,
-        request: req,
-        prev: own,
-        action: own ? "KEPT" : "NEW",
-        note: "Dairenin ek aracı",
-      });
-    } else {
-      putOnWaitlist(req.unitId, req, req.requestedArea, "Dairenin ek aracı için yer kalmadı");
-    }
-  }
-  const countOf = (unitId: number) => assignments.filter((a) => a.unitId === unitId).length;
-  const previousCount = new Map<number, number>();
-  for (const p of previousAssignments) previousCount.set(p.unitId, (previousCount.get(p.unitId) ?? 0) + 1);
-  for (const extra of [...extraPrev].sort(byRotation)) {
-    // Asıl aracı yer bulamayan dairenin ek aracı öne geçmez; talep veren dairede talepler esastır.
-    if (!assignedUnitIds.has(extra.unitId) || countOf(extra.unitId) >= previousCount.get(extra.unitId)!) continue;
-    if (unitsWithRequest.has(extra.unitId)) {
-      waitlist.push({
-        requestId: null,
-        unitId: extra.unitId,
-        unitNo: unitNoOf(extra.unitId),
-        requestedArea: extra.area,
-        plate: extra.plate ?? "",
-        reason: "Geçen yılki ek yeri için bu yıl talep yok",
-      });
-      continue;
-    }
-    const who = { unitId: extra.unitId, vehicleType: extra.vehicleType, priority: "NORMAL" as const };
-    const spot = take(extra.area, who, { own: extra.spotId, allowHeld: false }) ?? take("OPEN", who, { allowHeld: false });
-    if (spot) {
-      assign({
-        spot,
-        unitId: extra.unitId,
-        request: null,
-        prev: extra,
-        action: spot.zoneType === extra.area ? "KEPT" : "MOVED_OUT",
-        note:
-          spot.id === extra.spotId || spot.zoneType !== extra.area
-            ? "Dairenin ek aracı"
-            : "Dairenin ek aracı, yer numarası değişti",
-      });
-    } else {
-      waitlist.push({
-        requestId: null,
-        unitId: extra.unitId,
-        unitNo: unitNoOf(extra.unitId),
-        requestedArea: extra.area,
-        plate: extra.plate ?? "",
-        reason: "Dairenin ek aracı için yer kalmadı",
-      });
-    }
+    if (!spot) wait(car, car.wants, "Uygun boş yer kalmadı");
+    else if (car.wants === "COVERED") wait(car, "COVERED", "Kapalıda yer kalmadı, açık yer verildi");
   }
 
   assignments.sort((a, b) => {
     if (a.area !== b.area) return a.area === "COVERED" ? -1 : 1;
     return a.spotNo.localeCompare(b.spotNo, "tr", { numeric: true });
   });
-
+  // Bekleyenler seneye içeri girecekleri sırayla
+  waitlist.sort((a, b) => from(startUnitNo)(a, b));
+  const stillFree = released.filter((r) => !assignments.some((a) => a.spotId === r.spotId));
   const count = (fn: (a: PlannedAssignment) => boolean) => assignments.filter(fn).length;
 
   return {
     startUnitNo,
+    outUnitNo,
     assignments,
     waitlist,
+    released: stillFree,
     summary: {
-      coveredTotal: coveredSpots.length,
+      coveredTotal: spots.filter((s) => s.zoneType === "COVERED").length,
       coveredAssigned: count((a) => a.area === "COVERED"),
-      openTotal: openSpots.length,
+      openTotal: spots.filter((s) => s.zoneType === "OPEN").length,
       openAssigned: count((a) => a.area === "OPEN"),
       movedInCount: count((a) => a.rotationAction === "MOVED_IN"),
       movedOutCount: count((a) => a.rotationAction === "MOVED_OUT"),

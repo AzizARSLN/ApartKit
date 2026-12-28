@@ -41,7 +41,11 @@ export function printHtmlDocument(html: string, fileBaseName = "rapor"): void {
     window.setTimeout(cleanup, 60_000);
   };
 
-  window.setTimeout(triggerPrint, 250);
+  // Yazı tipi geç gelirse en çok iki saniye beklenir.
+  const wait = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+  void wait(250)
+    .then(() => Promise.race([doc.fonts?.ready, wait(2000)]))
+    .then(triggerPrint);
 }
 
 function openBlobFallback(html: string, fileBaseName: string): void {

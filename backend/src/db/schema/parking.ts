@@ -74,6 +74,10 @@ export const parkingRotationPlans = pgTable(
     termYear: integer("term_year").notNull(),
     title: varchar("title", { length: 200 }).notNull(),
     startUnitNo: varchar("start_unit_no", { length: 32 }).notNull().default("1"),
+    /** Dışarı çıkma sırasının ilk dairesi; boşsa start_unit_no. */
+    outUnitNo: varchar("out_unit_no", { length: 32 }),
+    /** Sırayla dışarı çıkan araç sayısı; boşsa kapalı isteyen herkes için. */
+    swapCount: integer("swap_count"),
     decisionNo: varchar("decision_no", { length: 32 }),
     decisionDate: timestamp("decision_date", { withTimezone: true }),
     status: varchar("status", { length: 24 }).notNull().default("DRAFT"), // DRAFT | FINALIZED

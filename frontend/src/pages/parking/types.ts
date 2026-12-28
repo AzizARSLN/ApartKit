@@ -66,6 +66,8 @@ export type RotationPlan = {
   termYear: number;
   title: string;
   startUnitNo: string;
+  outUnitNo: string | null;
+  swapCount: number | null;
   decisionNo: string | null;
   decisionDate: string | null;
   status: "DRAFT" | "FINALIZED";
@@ -75,6 +77,7 @@ export type RotationPlan = {
 
 export type RotationPreview = {
   startUnitNo: string;
+  outUnitNo: string;
   assignments: Array<{
     spotId: number;
     spotNo: string;
@@ -97,6 +100,7 @@ export type RotationPreview = {
     plate: string;
     reason: string;
   }>;
+  released: Array<{ unitId: number; unitNo: string; spotId: number; spotNo: string; area: ZoneType }>;
   summary: {
     coveredTotal: number;
     coveredAssigned: number;
@@ -146,9 +150,17 @@ export const REQUEST_STATUS_LABELS: Record<string, string> = {
 };
 
 export const ACTION_LABELS: Record<string, string> = {
-  KEPT: "Yerinde kaldı",
+  KEPT: "Aynı alanda",
   MOVED_IN: "Kapalıya geçti",
   MOVED_OUT: "Açığa geçti",
   NEW: "Yeni yer",
   MANUAL: "Elle verildi",
 };
+
+/** Elle taşınan araçta da asıl değişiklik görünsün. */
+export function effectiveAction(row: { rotationAction: string; previousArea: string | null; area: ZoneType }): string {
+  if (row.rotationAction !== "MANUAL" || !row.previousArea) return row.rotationAction;
+  if (row.previousArea === "NONE") return "NEW";
+  if (row.previousArea === row.area) return "KEPT";
+  return row.area === "COVERED" ? "MOVED_IN" : "MOVED_OUT";
+}

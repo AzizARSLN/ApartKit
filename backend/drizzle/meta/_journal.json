@@ -99,6 +99,13 @@
       "when": 1757700000000,
       "tag": "0013_accounts_and_sites",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1757800000000,
+      "tag": "0014_parking_swap",
+      "breakpoints": true
     }
   ]
 }

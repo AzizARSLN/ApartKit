@@ -23,6 +23,7 @@ export function SpotDrawer({
   termYear,
   spot,
   zone,
+  zones,
   assignment,
   assignments,
   requests,
@@ -34,6 +35,7 @@ export function SpotDrawer({
   termYear: number;
   spot: ParkingSpot;
   zone: ParkingZone;
+  zones: ParkingZone[];
   assignment?: ParkingAssignmentRow;
   assignments: ParkingAssignmentRow[];
   requests: ParkingRequestRow[];
@@ -88,6 +90,9 @@ export function SpotDrawer({
 
   return (
     <Drawer title={spot.spotNo} subtitle={`${zone.name}, ${termYear} yılı`} onClose={onClose}>
+      {assignment ? (
+        <MoveCar zones={zones} from={zone} assignment={assignment} assignments={assignments} onDone={finish} />
+      ) : null}
       {spot.status === "MAINTENANCE" && !assignment ? (
         <p>Bu yer bakımda. Daireye vermek için aşağıdan durumunu “Aktif” yapın.</p>
       ) : (
@@ -113,9 +118,7 @@ export function SpotDrawer({
               </div>
             </div>
           ) : null}
-          {assignment ? (
-            <p className="text-lg font-semibold">{unitLabel(assignment)}</p>
-          ) : (
+          {assignment ? null : (
             <Field label="Daire">
               <select className="select" required value={unitId} onChange={(e) => setUnitId(e.target.value)}>
                 <option value="">Daire seçin</option>
@@ -143,10 +146,10 @@ export function SpotDrawer({
               <VehicleSelect value={vehicle} onChange={setVehicle} />
             </Field>
           </div>
-          <p className="muted text-sm">Elle verilen yer, yıllık dağıtım yeniden çalışsa da değişmez.</p>
+          <p className="muted text-sm">Elle verdiğiniz veya değiştirdiğiniz yer, dağıtım yeniden çalışsa da korunur.</p>
           <FormError error={assign.error ?? release.error} />
           <div className="flex flex-wrap gap-2">
-            <button className="btn" type="submit" disabled={!unitId || assign.isPending}>
+            <button className={assignment ? "btn btn-ghost" : "btn"} type="submit" disabled={!unitId || assign.isPending}>
               {assignment ? "Araç bilgisini kaydet" : "Yeri daireye ver"}
             </button>
             {assignment ? (
@@ -165,6 +168,83 @@ export function SpotDrawer({
       )}
       <SpotSettings spot={spot} zone={zone} occupied={!!assignment} onDone={finish} />
     </Drawer>
+  );
+}
+
+/** Aracı başka yere alır; yer doluysa iki araç yer değiştirir. */
+function MoveCar({
+  zones,
+  from,
+  assignment,
+  assignments,
+  onDone,
+}: {
+  zones: ParkingZone[];
+  from: ParkingZone;
+  assignment: ParkingAssignmentRow;
+  assignments: ParkingAssignmentRow[];
+  onDone: (message: string) => Promise<void>;
+}) {
+  const [target, setTarget] = useState("");
+  const bySpot = new Map(assignments.map((a) => [a.spotId, a]));
+  const spots = zones.flatMap((z) => z.spots.map((s) => ({ ...s, zone: z })));
+  const chosen = spots.find((s) => String(s.id) === target);
+  const other = chosen ? bySpot.get(chosen.id) : undefined;
+  // Önce karşı alan: en sık yapılan iş içeri ya da dışarı almak.
+  const groups = [...zones].sort((a, b) => Number(a.zoneType === from.zoneType) - Number(b.zoneType === from.zoneType));
+  const move = useMutation({
+    mutationFn: () =>
+      api(`/parking/assignments/${assignment.id}/move`, {
+        method: "POST",
+        body: JSON.stringify({ spotId: Number(target), swapWithId: other?.id ?? null }),
+      }),
+    onSuccess: () =>
+      onDone(
+        other
+          ? `${unitLabel(assignment)}, ${chosen?.spotNo} numaraya; ${unitLabel(other)}, ${assignment.spotNo} numaraya geçti.`
+          : `${unitLabel(assignment)}, ${chosen?.spotNo} numaraya geçti.`,
+      ),
+  });
+  return (
+    <form
+      className="space-y-3 mb-6"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (target) move.mutate();
+      }}
+    >
+      <p className="text-lg font-semibold">{unitLabel(assignment)}</p>
+      <Field label="Bu aracı başka yere al">
+        <select className="select" value={target} onChange={(e) => setTarget(e.target.value)}>
+          <option value="">Yer seçin</option>
+          {groups.map((z) => (
+            <optgroup key={z.id} label={z.name}>
+              {z.spots
+                .filter((s) => s.id !== assignment.spotId && (bySpot.has(s.id) || s.status === "ACTIVE"))
+                .map((s) => {
+                  const a = bySpot.get(s.id);
+                  return (
+                    <option key={s.id} value={s.id}>
+                      {s.spotNo}: {a ? `${unitLabel(a)}${a.plate ? `, ${a.plate}` : ""}` : "boş"}
+                    </option>
+                  );
+                })}
+            </optgroup>
+          ))}
+        </select>
+      </Field>
+      {chosen ? (
+        <p className="text-sm" role="status">
+          {other
+            ? `${unitLabel(assignment)}, ${chosen.spotNo} numaraya; ${unitLabel(other)}, ${assignment.spotNo} numaraya geçer.`
+            : `${unitLabel(assignment)}, ${chosen.spotNo} numaraya geçer; ${assignment.spotNo} boş kalır.`}
+        </p>
+      ) : null}
+      <FormError error={move.error} />
+      <button className="btn" type="submit" disabled={!target || move.isPending}>
+        {other ? "Yerlerini değiştir" : chosen ? `${chosen.spotNo} numaraya al` : "Yeri değiştir"}
+      </button>
+    </form>
   );
 }
 

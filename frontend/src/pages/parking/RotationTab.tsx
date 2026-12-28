@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Printer } from "lucide-react";
+import { FileDown, Printer } from "lucide-react";
 import { useState } from "react";
 import { ConfirmButton, Field } from "../../components/Drawer";
 import { EmptyState, FormError, formatDateTr } from "../../components/ui";
@@ -7,11 +7,14 @@ import { api } from "../../lib/api";
 import { printHtmlDocument } from "../../lib/printHtml";
 import { unitLabel, type UnitOption } from "../../lib/units";
 import { buildRotationMinutesHtml } from "./print";
+import { buildShareSheetHtml } from "./shareSheet";
 import {
   ACTION_LABELS,
   AREA_LABELS,
+  effectiveAction,
   type ParkingAssignmentRow,
   type ParkingRequestRow,
+  type ParkingZone,
   type RotationPlan,
   type RotationPreview,
 } from "./types";
@@ -25,6 +28,7 @@ type Line = {
   previousArea: string | null;
   action: string;
   note: string | null;
+  onMove?: () => void;
 };
 
 export function RotationTab({
@@ -35,7 +39,8 @@ export function RotationTab({
   assignments,
   requests,
   units,
-  spotCount,
+  zones,
+  onMove,
   onNotice,
 }: {
   siteId: number;
@@ -45,16 +50,27 @@ export function RotationTab({
   assignments: ParkingAssignmentRow[];
   requests: ParkingRequestRow[];
   units: UnitOption[];
-  spotCount: number;
+  zones: ParkingZone[];
+  /** Yerin panelini açar; araç oradan taşınır. */
+  onMove: (spotId: number) => void;
   onNotice: (message: string) => void;
 }) {
   const qc = useQueryClient();
   const [startUnitNo, setStartUnitNo] = useState(plan?.startUnitNo ?? units[0]?.unitNo ?? "");
+  const [outUnitNo, setOutUnitNo] = useState(plan?.outUnitNo ?? plan?.startUnitNo ?? units[0]?.unitNo ?? "");
+  const [swapCount, setSwapCount] = useState(plan ? String(plan.swapCount ?? "") : "1");
+  const [showPlates, setShowPlates] = useState(true);
   const [decisionNo, setDecisionNo] = useState(plan?.decisionNo ?? "");
   const [decisionDate, setDecisionDate] = useState(plan?.decisionDate?.slice(0, 10) ?? "");
-  const [includeOpenHolders, setIncludeOpenHolders] = useState(true);
   const [reopened, setReopened] = useState(false);
   const locked = plan?.status === "FINALIZED" && !reopened;
+  const spotCount = zones.reduce((n, z) => n + z.spots.length, 0);
+  const order = {
+    startUnitNo,
+    outUnitNo,
+    swapCount: swapCount.trim() === "" ? null : Number(swapCount),
+  };
+  const countValid = order.swapCount === null || (Number.isInteger(order.swapCount) && order.swapCount >= 0);
   const unitNos = [...new Set(units.map((u) => u.unitNo))];
   const unitById = new Map(units.map((u) => [u.id, u]));
 
@@ -62,7 +78,7 @@ export function RotationTab({
     mutationFn: () =>
       api<RotationPreview>("/parking/rotation/preview", {
         method: "POST",
-        body: JSON.stringify({ siteId, termYear, startUnitNo, includeOpenHolders }),
+        body: JSON.stringify({ siteId, termYear, ...order }),
       }),
   });
   const apply = useMutation({
@@ -72,8 +88,7 @@ export function RotationTab({
         body: JSON.stringify({
           siteId,
           termYear,
-          startUnitNo,
-          includeOpenHolders,
+          ...order,
           decisionNo: decisionNo.trim(),
           decisionDate: decisionDate || undefined,
           finalize,
@@ -96,12 +111,27 @@ export function RotationTab({
         kurumName,
         termYear,
         startUnitNo: plan?.startUnitNo ?? startUnitNo,
+        outUnitNo: plan ? plan.outUnitNo : outUnitNo,
         decisionNo: plan?.decisionNo,
         decisionDate: plan?.decisionDate,
         draft: plan?.status !== "FINALIZED",
         rows: assignments.map((a) => ({ ...a, area: a.zoneType })),
       }),
       `otopark-tutanak-${termYear}`,
+    );
+
+  const printShare = () =>
+    printHtmlDocument(
+      buildShareSheetHtml({
+        kurumName,
+        termYear,
+        draft: plan?.status !== "FINALIZED",
+        zones,
+        assignments,
+        requests,
+        showPlates,
+      }),
+      `otopark-${termYear}`,
     );
 
   const result = preview.data;
@@ -114,9 +144,9 @@ export function RotationTab({
           <div>
             <h2 className="text-lg">{termYear} dağıtımı kesinleşti</h2>
             <p className="muted text-sm mt-1">
-              Daire {plan.startUnitNo} ile başladı{plan.decisionNo ? `, karar no ${plan.decisionNo}` : ""}
-              {plan.decisionDate ? `, ${formatDateTr(plan.decisionDate)}` : ""}. Tutanağı yazdırıp imzaya
-              sunabilirsiniz.
+              Kapalıya giriş Daire {plan.startUnitNo}, çıkış Daire {plan.outUnitNo ?? plan.startUnitNo} ile başladı{plan.decisionNo ? `, karar no ${plan.decisionNo}` : ""}
+              {plan.decisionDate ? `, ${formatDateTr(plan.decisionDate)}` : ""}. Araçları aşağıdaki listeden yine
+              taşıyabilirsiniz.
             </p>
           </div>
           <ConfirmButton
@@ -139,13 +169,29 @@ export function RotationTab({
           <div>
             <h2 className="text-lg">{termYear} dağıtımını hazırla</h2>
             <p className="muted text-sm mt-1 max-w-[70ch]">
-              Seçtiğiniz daireden başlayarak açıktakiler sırayla kapalıya girer, {termYear - 1} yılında kapalıda
-              olanlar aynı sırayla açığa çıkar. Önce her daire bir yer alır, ek araçlar artan yerlere yerleşir.
-              Engelli önceliği olan talepler her zaman öndedir.
+              Açıkta olup kapalı isteyenler sırayla içeri girer, kapalıdakiler sırayla dışarı çıkar; ikisi yer
+              değiştirir. Talep vermeyen daireler {termYear - 1} yerinde kalır. Kaydettikten sonra araçları elle
+              taşıyabilirsiniz.
             </p>
           </div>
           <div className="grid gap-4 sm:grid-cols-3">
-            <Field label="Sıranın başlayacağı daire">
+            <Field label="Dışarı çıkış hangi daireden başlasın">
+              <select
+                className="select"
+                value={outUnitNo}
+                onChange={(e) => {
+                  setOutUnitNo(e.target.value);
+                  preview.reset();
+                }}
+              >
+                {unitNos.map((no) => (
+                  <option key={no} value={no}>
+                    Daire {no}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="İçeri giriş hangi daireden başlasın">
               <select
                 className="select"
                 value={startUnitNo}
@@ -160,6 +206,19 @@ export function RotationTab({
                   </option>
                 ))}
               </select>
+            </Field>
+            <Field label="Kaç araç yer değiştirsin" hint="Boş bırakırsanız kapalı isteyen her daire için.">
+              <input
+                className="input"
+                type="number"
+                min={0}
+                max={999}
+                value={swapCount}
+                onChange={(e) => {
+                  setSwapCount(e.target.value);
+                  preview.reset();
+                }}
+              />
             </Field>
             <Field label="Genel kurul karar no">
               <input
@@ -179,29 +238,11 @@ export function RotationTab({
               />
             </Field>
           </div>
-          <label className="flex items-start gap-2 text-sm">
-            <input
-              className="mt-1"
-              type="checkbox"
-              checked={includeOpenHolders}
-              onChange={(e) => {
-                setIncludeOpenHolders(e.target.checked);
-                preview.reset();
-              }}
-            />
-            <span>
-              Açıktaki bütün daireler sıraya girsin
-              <span className="muted block">
-                Kapatırsanız yalnızca kapalı otopark talebi olan daireler içeri alınır. Açık otopark isteyenler her
-                iki durumda da dışarıda kalır.
-              </span>
-            </span>
-          </label>
           <FormError error={preview.error ?? apply.error} />
           {spotCount === 0 ? (
             <p className="text-sm">Dağıtım için önce Yerleşim sekmesinden park yeri ekleyin.</p>
           ) : null}
-          <button className="btn" type="submit" disabled={!startUnitNo || spotCount === 0 || preview.isPending}>
+          <button className="btn" type="submit" disabled={!startUnitNo || !countValid || spotCount === 0 || preview.isPending}>
             {preview.isPending ? "Hesaplanıyor…" : `Dağıtımı göster${openRequests ? ` (${openRequests} talep)` : ""}`}
           </button>
         </form>
@@ -229,7 +270,7 @@ export function RotationTab({
               </button>
               <ConfirmButton
                 className="btn"
-                question="Kesinleşince yalnızca yeniden açılarak değiştirilebilir."
+                question="Kesinleşen liste yeniden dağıtılmaz, araçlar tek tek taşınabilir."
                 confirmLabel="Kesinleştir"
                 pending={apply.isPending}
                 onConfirm={() => apply.mutate(true)}
@@ -252,6 +293,12 @@ export function RotationTab({
               </ul>
             </div>
           ) : null}
+          {result.released.length > 0 ? (
+            <p className="text-sm muted">
+              Sahibinin bu yıl istemediği ve boş kalan yerler:{" "}
+              {result.released.map((r) => `${r.spotNo} (${unitLabel(unitById.get(r.unitId) ?? r)})`).join(", ")}
+            </p>
+          ) : null}
           <Lines
             lines={result.assignments.map((a) => ({
               key: a.spotId,
@@ -260,7 +307,7 @@ export function RotationTab({
               unit: unitLabel(unitById.get(a.unitId) ?? a),
               plate: a.plate,
               previousArea: a.previousArea,
-              action: a.rotationAction,
+              action: effectiveAction(a),
               note: a.note,
             }))}
           />
@@ -271,14 +318,28 @@ export function RotationTab({
             <h2 className="text-lg">
               {termYear} listesi{plan?.status === "DRAFT" && assignments.length > 0 ? " (taslak)" : ""}
             </h2>
-            <button
-              className="btn btn-ghost btn-sm"
-              type="button"
-              disabled={assignments.length === 0}
-              onClick={printMinutes}
-            >
-              <Printer size={15} aria-hidden /> Tutanağı yazdır
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={showPlates} onChange={(e) => setShowPlates(e.target.checked)} />
+                Plakalar görünsün
+              </label>
+              <button
+                className="btn btn-sm"
+                type="button"
+                disabled={assignments.length === 0}
+                onClick={printShare}
+              >
+                <FileDown size={15} aria-hidden /> Dairelere PDF
+              </button>
+              <button
+                className="btn btn-ghost btn-sm"
+                type="button"
+                disabled={assignments.length === 0}
+                onClick={printMinutes}
+              >
+                <Printer size={15} aria-hidden /> Tutanağı yazdır
+              </button>
+            </div>
           </div>
           {assignments.length === 0 ? (
             <EmptyState title={`${termYear} için kayıtlı dağıtım yok`} hint="Yukarıdan dağıtımı hazırlayıp kaydedin." />
@@ -291,8 +352,9 @@ export function RotationTab({
                 unit: unitLabel(a),
                 plate: a.plate,
                 previousArea: a.previousArea,
-                action: a.rotationAction,
-                note: a.note,
+                action: effectiveAction({ ...a, area: a.zoneType }),
+                note: a.note ?? (a.rotationAction === "MANUAL" && a.previousArea ? "Elle değiştirildi" : null),
+                onMove: () => onMove(a.spotId),
               }))}
             />
           )}
@@ -320,6 +382,7 @@ function Lines({ lines }: { lines: Line[] }) {
             <th>Plaka</th>
             <th>Alan</th>
             <th>Önceki yeri</th>
+            {lines.some((l) => l.onMove) ? <th aria-label="İşlem" /> : null}
           </tr>
         </thead>
         <tbody>
@@ -335,7 +398,19 @@ function Lines({ lines }: { lines: Line[] }) {
               </td>
               <td data-label="Plaka">{l.plate ? <span className="plate">{l.plate}</span> : "Yok"}</td>
               <td data-label="Alan">{AREA_LABELS[l.area]}</td>
-              <td data-label="Önceki yeri">{AREA_LABELS[l.previousArea ?? "NONE"]}</td>
+              <td data-label="Önceki yeri">{l.previousArea ? AREA_LABELS[l.previousArea] : "Bilinmiyor"}</td>
+              {l.onMove ? (
+                <td>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    type="button"
+                    aria-label={`${l.spotNo} numaradaki aracı taşı`}
+                    onClick={l.onMove}
+                  >
+                    Taşı
+                  </button>
+                </td>
+              ) : null}
             </tr>
           ))}
         </tbody>

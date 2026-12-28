@@ -131,7 +131,7 @@ describe("parking rotation", () => {
     expect(result.summary.movedOutCount).toBe(1);
     expect(result.assignments.find((a) => a.unitId === 2)?.spotId).toBe(2);
     expect(result.assignments.find((a) => a.requestId === 2)?.area).toBe("OPEN");
-    expect(result.waitlist).toEqual([]);
+    expect(result.waitlist.map((w) => w.requestId)).toEqual([2]);
   });
 
   it("leaves manual assignments alone", () => {
@@ -156,7 +156,51 @@ describe("parking rotation", () => {
     expect(result.waitlist.map((w) => [w.unitId, w.requestId])).toEqual([[2, null]]);
   });
 
-  it("swaps the real Doruk Park list flat by flat and keeps every car", () => {
+  it("keeps flats without a request where they are", () => {
+    const result = computeParkingRotation({
+      startUnitNo: "1", units, requests: [], spots: [spot(1, "COVERED"), spot(2, "OPEN")],
+      previousAssignments: [held(1, 1, "COVERED"), held(2, 2, "OPEN")],
+    });
+    expect(result.assignments.map((a) => [a.unitId, a.spotId, a.rotationAction])).toEqual([[1, 1, "KEPT"], [2, 2, "KEPT"]]);
+  });
+
+  it("matches each car of a flat to its own place and reports places nobody asked for", () => {
+    const result = computeParkingRotation({
+      startUnitNo: "1", units, previousAssignments: [held(1, 1, "COVERED"), held(1, 2, "OPEN"), held(1, 3, "OPEN")],
+      spots: [spot(1, "COVERED"), spot(2, "OPEN"), spot(3, "OPEN")],
+      requests: [
+        ask(1, 1, { currentArea: "OPEN", requestedArea: "OPEN" }),
+        ask(2, 1, { currentArea: "COVERED" }),
+      ],
+    });
+    expect(result.assignments.map((a) => [a.requestId, a.spotId])).toEqual([[2, 1], [1, 2]]);
+    expect(result.released.map((r) => r.spotId)).toEqual([3]);
+  });
+
+  it("trades a covered car that wants out before taking anyone's turn", () => {
+    const result = computeParkingRotation({
+      startUnitNo: "1", outUnitNo: "2", swapCount: 0, units,
+      spots: [spot(1, "COVERED"), spot(2, "COVERED"), spot(3, "OPEN")],
+      previousAssignments: [held(1, 1, "COVERED"), held(2, 2, "COVERED"), held(3, 3, "OPEN")],
+      requests: [
+        ask(1, 1, { currentArea: "COVERED", requestedArea: "OPEN" }),
+        ask(2, 3, { currentArea: "OPEN" }),
+      ],
+    });
+    expect(result.assignments.map((a) => [a.unitId, a.spotId])).toEqual([[3, 1], [2, 2], [1, 3]]);
+  });
+
+  it("does not push a flat out for another flat's second car", () => {
+    const result = computeParkingRotation({
+      startUnitNo: "1", units, spots: [spot(1, "COVERED"), spot(2, "COVERED"), spot(3, "OPEN")],
+      previousAssignments: [held(1, 1, "COVERED"), held(2, 2, "COVERED"), held(1, 3, "OPEN")],
+      requests: [ask(1, 1, { currentArea: "COVERED" }), ask(2, 1, { currentArea: "OPEN" })],
+    });
+    expect(result.summary.movedOutCount).toBe(0);
+    expect(result.waitlist.map((w) => w.requestId)).toEqual([2]);
+  });
+
+  describe("Doruk Park 2027", () => {
     const covered: Record<number, number[]> = {
       25: [29, 36, 44], 33: [30], 31: [32], 10: [34], 26: [35], 18: [37], 28: [38, 47], 24: [39],
       6: [40], 19: [41], 11: [42], 27: [43],
@@ -168,28 +212,53 @@ describe("parking rotation", () => {
     const list = (map: Record<number, number[]>, area: "COVERED" | "OPEN") =>
       Object.entries(map).flatMap(([unit, nos]) => nos.map((no) => ({ ...held(Number(unit), no, area), plate: null })));
     const previous = [...list(covered, "COVERED"), ...list(open, "OPEN")].sort((a, b) => a.spotId - b.spotId);
-    const result = computeParkingRotation({
-      startUnitNo: "1", includeOpenHolders: true, requests: [], previousAssignments: previous,
+    const spots = [...previous.map((p) => spot(p.spotId, p.area)), spot(26, "OPEN")];
+    // [daire, bugün, istenen, bugünkü yer no]: K kapalı, A açık, - boş
+    const forms: Array<[number, string, string, number?]> = [
+      [3, "A", "A"], [3, "A", "A"], [19, "K", "K"], [31, "K", "K"], [30, "A", "A"], [25, "K", "K"], [32, "A", "A"],
+      [32, "A", "A"], [33, "A", "A"], [33, "K", "K"], [17, "A", "K"], [17, "A", "K"], [16, "A", "K"], [29, "A", "A"],
+      [29, "-", "K"], [15, "A", "A"], [5, "A", "A"], [28, "K", "K"], [28, "K", "K"], [12, "A", "K"],
+      [12, "A", "K", 26], [10, "K", "K"], [27, "K", "K"], [14, "A", "A"], [18, "K", "K"], [18, "A", "A"],
+      [22, "A", "K"], [22, "A", "A"], [24, "K", "K"], [24, "K", "K"], [24, "A", "K"], [26, "K", "K"], [23, "A", "K"],
+      [23, "A", "A"], [6, "K", "K"], [6, "A", "A"], [4, "A", "K"], [13, "A", "A"], [2, "K", "K"], [1, "A", "A"],
+    ];
+    const area = { K: "COVERED", A: "OPEN", "-": "NONE" } as Record<string, "COVERED" | "OPEN" | "NONE">;
+    const base = {
+      startUnitNo: "1", outUnitNo: "19", spots, previousAssignments: previous,
       units: Array.from({ length: 33 }, (_, i) => ({ id: i + 1, unitNo: String(i + 1) })),
-      spots: previous.map((p) => spot(p.spotId, p.area)),
-    });
-    const inside = result.assignments.filter((a) => a.area === "COVERED").map((a) => a.unitId).sort((a, b) => a - b);
-    expect(inside).toEqual([1, 3, 4, 5, 7, 9, 12, 14, 15, 16, 17, 22, 23, 29, 30]);
-    expect(result.assignments).toHaveLength(previous.length);
-    expect(new Set(result.assignments.map((a) => a.spotId)).size).toBe(previous.length);
-    for (const unit of new Set(previous.map((p) => p.unitId))) {
-      expect(result.assignments.filter((a) => a.unitId === unit)).toHaveLength(previous.filter((p) => p.unitId === unit).length);
-    }
-    expect(result.waitlist.map((w) => w.unitId)).toEqual([32]);
-  });
+      requests: forms.map(([unit, now, want, at], i) =>
+        ask(i + 1, unit, { currentArea: area[now], requestedArea: area[want], currentSpotId: at ?? null })),
+    };
+    const inside = (r: ReturnType<typeof computeParkingRotation>) =>
+      r.assignments.filter((a) => a.area === "COVERED").map((a) => a.unitId).sort((a, b) => a - b);
 
-  it("lets a flat that asked for the open lot stay outside during the swap", () => {
-    const result = computeParkingRotation({
-      startUnitNo: "1", units, includeOpenHolders: true,
-      spots: [spot(1, "COVERED"), spot(2, "OPEN"), spot(3, "OPEN")],
-      previousAssignments: [held(1, 1, "COVERED"), held(2, 2, "OPEN"), held(3, 3, "OPEN")],
-      requests: [ask(1, 2, { requestedArea: "OPEN" })],
+    it("sends flat 19 out and brings in the smallest open flat that asked", () => {
+      const result = computeParkingRotation({ ...base, swapCount: 1 });
+      const at = (unit: number) => result.assignments.filter((a) => a.unitId === unit).map((a) => a.spotId);
+      expect(at(4)).toEqual([41]);
+      expect(at(19)).toEqual([25]);
+      expect(at(7)).toEqual([16]);
+      expect(at(12)).toEqual([5, 26]);
+      expect(at(13)).toEqual([27]);
+      expect(inside(result)).toEqual([2, 4, 6, 10, 11, 18, 24, 24, 25, 26, 27, 28, 28, 31, 33]);
+      expect(result.summary).toMatchObject({ movedInCount: 1, movedOutCount: 1, coveredAssigned: 15, openAssigned: 27 });
+      expect(new Set(result.assignments.map((a) => a.spotId)).size).toBe(42);
+      expect(result.assignments).toHaveLength(42);
+      expect(result.waitlist.map((w) => w.unitId)).toEqual([12, 12, 16, 17, 17, 19, 22, 23, 24, 29]);
     });
-    expect(result.assignments.map((a) => [a.unitId, a.spotId])).toEqual([[3, 1], [2, 2], [1, 3]]);
+
+    it("lets everyone who asked in when there is no limit", () => {
+      const result = computeParkingRotation({ ...base, swapCount: null });
+      expect(result.assignments.filter((a) => a.rotationAction === "MOVED_IN").map((a) => a.unitId).sort((a, b) => a - b))
+        .toEqual([4, 12, 16, 17, 22, 23, 29]);
+      expect(result.assignments).toHaveLength(42);
+    });
+
+    it("gives the same places again after a manual swap", () => {
+      const first = computeParkingRotation({ ...base, swapCount: 1 });
+      const pin = first.assignments.filter((a) => a.unitId === 17);
+      const again = computeParkingRotation({ ...base, swapCount: 1, pinned: pin.slice(1) });
+      expect(again.assignments.map((a) => [a.unitId, a.spotId])).toEqual(first.assignments.map((a) => [a.unitId, a.spotId]));
+    });
   });
 });

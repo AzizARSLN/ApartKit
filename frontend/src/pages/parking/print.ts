@@ -1,6 +1,6 @@
 import { formatDateTr } from "../../components/ui";
 import { unitLabel } from "../../lib/units";
-import { ACTION_LABELS, AREA_LABELS, type ParkingRequestRow, VEHICLE_LABELS, type ZoneType } from "./types";
+import { ACTION_LABELS, AREA_LABELS, effectiveAction, type ParkingRequestRow, VEHICLE_LABELS, type ZoneType } from "./types";
 
 function escapeHtml(value: string | null | undefined): string {
   return String(value ?? "")
@@ -50,6 +50,7 @@ export function buildRotationMinutesHtml(params: {
   kurumName: string;
   termYear: number;
   startUnitNo: string;
+  outUnitNo?: string | null;
   decisionNo?: string | null;
   decisionDate?: string | null;
   draft: boolean;
@@ -65,7 +66,7 @@ export function buildRotationMinutesHtml(params: {
     note: string | null;
   }>;
 }) {
-  const { kurumName, termYear, startUnitNo, decisionNo, decisionDate, draft, rows } = params;
+  const { kurumName, termYear, startUnitNo, outUnitNo, decisionNo, decisionDate, draft, rows } = params;
   const bodyRows = rows
     .map(
       (r, idx) => `<tr>
@@ -76,7 +77,7 @@ export function buildRotationMinutesHtml(params: {
         <td>${escapeHtml(r.plate ?? "—")}</td>
         <td>${escapeHtml(VEHICLE_LABELS[r.vehicleType] ?? r.vehicleType)}</td>
         <td>${escapeHtml(AREA_LABELS[r.previousArea ?? "NONE"] ?? "—")}</td>
-        <td>${escapeHtml(ACTION_LABELS[r.rotationAction] ?? r.rotationAction)}</td>
+        <td>${escapeHtml(ACTION_LABELS[effectiveAction(r)] ?? r.rotationAction)}</td>
         <td>${escapeHtml(r.note ?? "")}</td>
       </tr>`,
     )
@@ -97,12 +98,12 @@ export function buildRotationMinutesHtml(params: {
 </style></head><body>
   <h1>${escapeHtml(kurumName)} — ${termYear} YILI OTOPARK ROTASYON VE TAHSİS TUTANAĞI${draft ? " (TASLAK)" : ""}</h1>
   <div class="sub">
-    Başlangıç Daire No: <strong>${escapeHtml(startUnitNo)}</strong>
+    Giriş sırası: Daire <strong>${escapeHtml(startUnitNo)}</strong> &nbsp;|&nbsp; Çıkış sırası: Daire <strong>${escapeHtml(outUnitNo ?? startUnitNo)}</strong>
     ${decisionNo ? ` &nbsp;|&nbsp; Karar No: <strong>${escapeHtml(decisionNo)}</strong>` : ""}
     ${decisionDate ? ` &nbsp;|&nbsp; Karar Tarihi: <strong>${escapeHtml(formatDateTr(decisionDate))}</strong>` : ""}
     &nbsp;|&nbsp; Düzenlenme Tarihi: <strong>${escapeHtml(new Date().toLocaleDateString("tr-TR"))}</strong>
   </div>
-  <p>634 sayılı Kat Mülkiyeti Kanunu ve site yönetim planı uyarınca, kapalı ve açık otopark alanlarının adil ve dönüşümlü kullanımını sağlamak amacıyla ${escapeHtml(startUnitNo)} nolu daireden başlayarak yıllık rotasyon ve talep değerlendirmesi yapılmış; oluşan yerleşim tablosu aşağıda imza altına alınmıştır.</p>
+  <p>634 sayılı Kat Mülkiyeti Kanunu ve site yönetim planı uyarınca, kapalı ve açık otopark alanlarının adil ve dönüşümlü kullanımını sağlamak amacıyla kapalı otoparka giriş ${escapeHtml(startUnitNo)}, çıkış ${escapeHtml(outUnitNo ?? startUnitNo)} nolu daireden başlatılarak yıllık rotasyon ve talep değerlendirmesi yapılmış; oluşan yerleşim tablosu aşağıda imza altına alınmıştır.</p>
   <table>
     <thead><tr>
       <th>#</th><th>Park Yeri</th><th>Alan</th><th>Daire</th><th>Plaka</th><th>Araç Türü</th><th>Önceki Yer</th><th>İşlem</th><th>Açıklama</th>
