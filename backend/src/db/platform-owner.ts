@@ -1,6 +1,7 @@
 /**
  * Var olan bir yönetici hesabına sistem sahibi yetkisi verir: yeni site açabilir, siteleri durdurabilir.
- * Kullanım: npm run platform:owner -- yonetici@ornek.com
+ * Sunucuda: docker compose exec api node dist/db/platform-owner.js yonetici@ornek.com
+ * Geliştirmede: npm run platform:owner -- yonetici@ornek.com
  */
 import { and, eq } from "drizzle-orm";
 import { db, pool } from "./client.js";

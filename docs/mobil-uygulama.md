@@ -48,7 +48,7 @@ Bir sunucu ve bir uygulama birden çok siteye hizmet eder. Uygulama, girişten s
 Aynı telefonla iki sitede hesabı olan kişiye hangi siteye gireceği sorulur.
 
 1. Bir kez, sunucuda sistem sahibini belirleyin:
-   `docker compose exec api npm run platform:owner -- yonetici@ornek.com`
+   `docker compose exec api node dist/db/platform-owner.js yonetici@ornek.com`
 2. Panelden çıkıp girin. Ayarlar > Siteler'den **Yeni site** deyin; yöneticisi için giriş kodu çıkar.
 3. Yeni yönetici panelde **Kodum var** ile şifresini belirler, dairelerini ve sakinlerini ekler.
 
