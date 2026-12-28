@@ -6,6 +6,7 @@ import {
   Fuel,
   Gavel,
   History,
+  KeyRound,
   Landmark,
   LayoutDashboard,
   LogOut,
@@ -27,7 +28,7 @@ import { useAuth } from "../auth/AuthContext";
 import { siteTitle } from "../lib/siteTitle";
 import { useKurum } from "../lib/useSite";
 
-type NavItem = { to: string; label: string; icon: LucideIcon };
+type NavItem = { to: string; label: string; icon: LucideIcon; permission?: string; superAdmin?: boolean };
 type Section = { key: string; label: string; icon: LucideIcon; items: NavItem[] };
 
 const sections: Section[] = [
@@ -35,18 +36,18 @@ const sections: Section[] = [
     key: "home",
     label: "Özet",
     icon: LayoutDashboard,
-    items: [{ to: "/dashboard", label: "Özet", icon: LayoutDashboard }],
+    items: [{ to: "/dashboard", label: "Özet", icon: LayoutDashboard, permission: "report:finance" }],
   },
   {
     key: "finance",
     label: "Finans",
     icon: Wallet,
     items: [
-      { to: "/finance/charges", label: "Aidat ve tahakkuk", icon: Receipt },
-      { to: "/finance/bank", label: "Banka mutabakatı", icon: Landmark },
-      { to: "/finance/payments", label: "Tahsilatlar", icon: Banknote },
-      { to: "/finance/expenses", label: "Giderler", icon: Wallet },
-      { to: "/finance/reports", label: "Raporlar", icon: BarChart3 },
+      { to: "/finance/charges", label: "Aidat ve tahakkuk", icon: Receipt, permission: "charge:preview" },
+      { to: "/finance/bank", label: "Banka mutabakatı", icon: Landmark, permission: "banking:import" },
+      { to: "/finance/payments", label: "Tahsilatlar", icon: Banknote, permission: "report:finance" },
+      { to: "/finance/expenses", label: "Giderler", icon: Wallet, permission: "expense:write" },
+      { to: "/finance/reports", label: "Raporlar", icon: BarChart3, permission: "report:finance" },
     ],
   },
   {
@@ -54,9 +55,10 @@ const sections: Section[] = [
     label: "Site",
     icon: Building2,
     items: [
-      { to: "/management/units", label: "Daireler", icon: Building2 },
-      { to: "/management/residents", label: "Sakinler", icon: Users },
-      { to: "/management/employees", label: "Personel", icon: UserCog },
+      { to: "/management/units", label: "Daireler", icon: Building2, permission: "unit:read" },
+      { to: "/management/residents", label: "Sakinler", icon: Users, permission: "person:read" },
+      { to: "/management/accounts", label: "Giriş hesapları", icon: KeyRound, permission: "user:manage" },
+      { to: "/management/employees", label: "Personel", icon: UserCog, permission: "employee:manage" },
     ],
   },
   {
@@ -64,7 +66,7 @@ const sections: Section[] = [
     label: "İşler",
     icon: Wrench,
     items: [
-      { to: "/operations/tickets", label: "Talepler", icon: Wrench },
+      { to: "/operations/tickets", label: "Talepler", icon: Wrench, permission: "ticket:manage" },
       { to: "/operations/parking", label: "Otopark", icon: Car },
       { to: "/operations/fuel", label: "Yakıt", icon: Fuel },
       { to: "/communication/announcements", label: "Duyurular", icon: Megaphone },
@@ -76,14 +78,18 @@ const sections: Section[] = [
     label: "Ayarlar",
     icon: Settings,
     items: [
-      { to: "/settings", label: "Kurum", icon: Settings },
-      { to: "/settings/audit", label: "İşlem geçmişi", icon: History },
+      { to: "/settings", label: "Kurum", icon: Settings, permission: "tenant:write" },
+      { to: "/settings/sites", label: "Siteler", icon: Building2, superAdmin: true },
+      { to: "/settings/audit", label: "İşlem geçmişi", icon: History, permission: "audit:read" },
     ],
   },
 ];
 
-function sectionOf(pathname: string): Section {
-  return sections.find((s) => s.items.some((i) => pathname === i.to || pathname.startsWith(`${i.to}/`))) ?? sections[0];
+/** Hesabın yetkisiyle açılabilen sayfalar; hiç sayfası kalmayan bölüm görünmez. */
+function allowedSections(can: (permission: string) => boolean, superAdmin: boolean): Section[] {
+  return sections
+    .map((s) => ({ ...s, items: s.items.filter((i) => (i.superAdmin ? superAdmin : !i.permission || can(i.permission))) }))
+    .filter((s) => s.items.length > 0);
 }
 
 const THEME_KEY = "apartkit.theme";
@@ -113,7 +119,7 @@ function useTheme() {
 }
 
 export function AppLayout() {
-  const { session, logout } = useAuth();
+  const { session, logout, can } = useAuth();
   const location = useLocation();
   const { theme, toggle } = useTheme();
   const kurumQuery = useKurum();
@@ -126,7 +132,9 @@ export function AppLayout() {
   });
   // Bölüme dönünce o bölümde en son bakılan sayfa açılsın
   const [lastVisited, setLastVisited] = useState<Record<string, string>>({});
-  const current = sectionOf(location.pathname);
+  const visible = allowedSections(can, !!session?.user.roles.includes("SUPER_ADMIN"));
+  const found = visible.find((s) => s.items.some((i) => i.to === location.pathname));
+  const current = found ?? visible[0];
   useEffect(() => {
     setLastVisited((prev) =>
       prev[current.key] === location.pathname ? prev : { ...prev, [current.key]: location.pathname },
@@ -150,6 +158,9 @@ export function AppLayout() {
 
   if (!session) return <Navigate to="/login" replace state={{ from: location }} />;
 
+  // Yetkisi olmayan sayfanın adresi elle yazılırsa ya da yetki değiştiyse açılabilen ilk sayfaya gidilir
+  if (!found) return <Navigate to={visible[0].items[0].to} replace />;
+
   const hasPages = current.items.length > 1;
   const themeLabel = theme === "dark" ? "Açık temaya geç" : "Koyu temaya geç";
 
@@ -169,12 +180,12 @@ export function AppLayout() {
 
       <nav className="rail" aria-label="Bölümler">
         <div className="rail-sections">
-          {sections.map((section) => {
+          {visible.map((section) => {
             const active = section.key === current.key;
             return (
               <Link
                 key={section.key}
-                to={lastVisited[section.key] ?? section.items[0].to}
+                to={section.items.find((i) => i.to === lastVisited[section.key])?.to ?? section.items[0].to}
                 className={`rail-link ${active ? "is-active" : ""}`}
                 aria-current={active ? "true" : undefined}
                 onClick={(e) => {

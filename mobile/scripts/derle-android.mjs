@@ -127,7 +127,7 @@ const output = join(
   "android/app/build/outputs",
   store ? "bundle/release/app-release.aab" : "apk/release/app-release.apk",
 );
-const target = join(root, "cikti", `DorukPark-${config.expo.version}${store ? `-${config.expo.android.versionCode}.aab` : ".apk"}`);
+const target = join(root, "cikti", `${config.expo.name.replaceAll(" ", "")}-${config.expo.version}${store ? `-${config.expo.android.versionCode}.aab` : ".apk"}`);
 mkdirSync(dirname(target), { recursive: true });
 copyFileSync(output, target);
 console.log(`\nHazır: ${target}`);

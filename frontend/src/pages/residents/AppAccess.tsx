@@ -3,6 +3,7 @@ import { useState } from "react";
 import { ConfirmButton } from "../../components/Drawer";
 import { FormError, formatDateTr } from "../../components/ui";
 import { api } from "../../lib/api";
+import { copyText, type Invite, residentInviteMessage } from "../../lib/invite";
 import { useKurum } from "../../lib/useSite";
 import { siteTitle } from "../../lib/siteTitle";
 
@@ -17,7 +18,7 @@ export function AppAccess({ personId, name }: { personId: number; name: string }
   const access = useQuery({ queryKey: key, queryFn: () => api<Access>(`/residents/${personId}/app-access`) });
   const refresh = () => qc.invalidateQueries({ queryKey: key });
   const invite = useMutation({
-    mutationFn: () => api<{ code: string; expiresAt: string }>(`/residents/${personId}/invite`, { method: "POST" }),
+    mutationFn: () => api<Invite>(`/residents/${personId}/invite`, { method: "POST" }),
     onSuccess: () => {
       setCopied(false);
       return refresh();
@@ -32,11 +33,7 @@ export function AppAccess({ personId, name }: { personId: number; name: string }
   });
 
   const data = access.data;
-  const message = invite.data
-    ? `Merhaba ${name}, ${siteName} uygulamasına giriş kodunuz: ${invite.data.code}. Kod ${formatDateTr(
-        invite.data.expiresAt,
-      )} tarihine kadar geçerli. Uygulamada "Kodum var" seçeneğine dokunup kendi şifrenizi belirleyin.`
-    : "";
+  const message = invite.data ? residentInviteMessage(siteName, name, invite.data) : "";
 
   return (
     <section className="surface p-5 space-y-3">
@@ -59,11 +56,7 @@ export function AppAccess({ personId, name }: { personId: number; name: string }
           <button
             className="btn btn-sm"
             type="button"
-            onClick={() => {
-              // Pano yalnızca https'te çalışır; panel http'den açılıyorsa metin elle kopyalanır
-              if (navigator.clipboard) void navigator.clipboard.writeText(message).then(() => setCopied(true));
-              else window.prompt("Mesajı kopyalayın", message);
-            }}
+            onClick={() => void copyText(message).then(setCopied)}
           >
             {copied ? "Kopyalandı" : "Mesajı kopyala"}
           </button>

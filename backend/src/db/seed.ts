@@ -1,13 +1,12 @@
 import { and, eq } from "drizzle-orm";
 import { db, pool } from "./client.js";
 import {
-  chargeTypes,
-  expenseCategories,
   kurums,
   sites,
   userRoles,
   users,
 } from "./schema/index.js";
+import { ensureKurumDefaults } from "../modules/platform/kurum-setup.js";
 import { hashPassword } from "../shared/utils/crypto.js";
 
 function requiredEnv(name: string): string {
@@ -27,6 +26,12 @@ async function seed(): Promise<void> {
 
   let [kurum] = await db.select().from(kurums).where(eq(kurums.code, kurumCode)).limit(1);
   if (!kurum) {
+    // Kod Ayarlar'dan değiştirildiyse her açılışta ikinci bir site oluşturulmasın
+    const [any] = await db.select({ code: kurums.code }).from(kurums).limit(1);
+    if (any) {
+      console.log(`Seed atlandı: ${kurumCode} kodlu site yok, sistemde kayıtlı site var (${any.code}).`);
+      return;
+    }
     [kurum] = await db
       .insert(kurums)
       .values({
@@ -88,53 +93,7 @@ async function seed(): Promise<void> {
       .returning();
   }
 
-  const typeDefs = [
-    { code: "AIDAT", name: "Aidat", category: "DUES" },
-    { code: "YAKIT", name: "Yakıt", category: "FUEL" },
-    { code: "DIGER", name: "Site İşi / Diğer", category: "EXTRA" },
-    { code: "EK", name: "Ek Ödeme", category: "EXTRA" },
-  ] as const;
-
-  for (const def of typeDefs) {
-    const [existing] = await db
-      .select()
-      .from(chargeTypes)
-      .where(and(eq(chargeTypes.tenantId, kurum.id), eq(chargeTypes.code, def.code)))
-      .limit(1);
-    if (!existing) {
-      await db.insert(chargeTypes).values({
-        tenantId: kurum.id,
-        code: def.code,
-        name: def.name,
-        category: def.category,
-      });
-    }
-  }
-
-  const categoryDefs = [
-    { code: "GENEL", name: "Genel Gider" },
-    { code: "SU", name: "Su (ASKİ)" },
-    { code: "ELEKTRIK", name: "Elektrik" },
-    { code: "SGK", name: "SGK / Personel" },
-    { code: "INTERNET", name: "İnternet / Telekom" },
-    { code: "BANKA_MASRAF", name: "Banka Masrafı" },
-    { code: "BAKIM", name: "Bakım / Onarım" },
-  ] as const;
-
-  for (const def of categoryDefs) {
-    const [existing] = await db
-      .select()
-      .from(expenseCategories)
-      .where(and(eq(expenseCategories.tenantId, kurum.id), eq(expenseCategories.code, def.code)))
-      .limit(1);
-    if (!existing) {
-      await db.insert(expenseCategories).values({
-        tenantId: kurum.id,
-        code: def.code,
-        name: def.name,
-      });
-    }
-  }
+  await ensureKurumDefaults(db, kurum.id);
 
   console.log("Seed completed (no dummy units/residents).");
   console.log(`Kurum: ${kurum.name} (${kurum.code}) id=${kurum.id}`);

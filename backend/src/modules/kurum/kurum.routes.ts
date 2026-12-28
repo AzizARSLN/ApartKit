@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { db } from "../../db/client.js";
@@ -45,10 +45,17 @@ async function loadKurumBundle(kurumId: number) {
 }
 
 export async function kurumRoutes(app: FastifyInstance): Promise<void> {
-  // Giriş ekranı oturum açılmadan sitenin adını gösterir; birden fazla kurum varsa ad verilmez.
-  app.get("/public/site", async () => {
-    const rows = await db.select({ name: kurums.name }).from(kurums).limit(2);
-    return { name: rows.length === 1 ? rows[0].name : null };
+  // Giriş ekranı oturum açılmadan sitenin adını gösterir. Kod verilmezse ad yalnızca
+  // sunucuda tek site varken döner; site listesi dışarıya verilmez.
+  app.get("/public/site", async (request) => {
+    const { code } = z.object({ code: z.string().trim().max(64).optional() }).parse(request.query);
+    const active = eq(kurums.status, "ACTIVE");
+    const rows = await db
+      .select({ name: kurums.name, code: kurums.code })
+      .from(kurums)
+      .where(code ? and(active, eq(sql`upper(${kurums.code})`, code.toUpperCase())) : active)
+      .limit(2);
+    return rows.length === 1 ? rows[0] : { name: null, code: null };
   });
 
   app.get(

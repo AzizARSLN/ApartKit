@@ -8,7 +8,7 @@ const STORAGE_KEY = "dorukpark.session";
 export type Session = {
   accessToken: string;
   refreshToken: string;
-  user: { id: number; fullName: string; roles: string[] };
+  user: { id: number; fullName: string; roles: string[]; permissions?: string[] };
 };
 
 export class ApiError extends Error {
@@ -16,6 +16,7 @@ export class ApiError extends Error {
     public status: number,
     public code: string,
     message: string,
+    public details: unknown = null,
   ) {
     super(message);
   }
@@ -23,9 +24,11 @@ export class ApiError extends Error {
 
 let current: Session | null = null;
 let onSignedOut: () => void = () => {};
+let onRefreshed: (session: Session) => void = () => {};
 
-export function setSignedOutHandler(handler: () => void) {
-  onSignedOut = handler;
+export function setSessionHandlers(handlers: { signedOut: () => void; refreshed: (session: Session) => void }) {
+  onSignedOut = handlers.signedOut;
+  onRefreshed = handlers.refreshed;
 }
 
 export async function loadSession(): Promise<Session | null> {
@@ -46,7 +49,12 @@ export async function saveSession(session: Session | null): Promise<void> {
     ? JSON.stringify({
         accessToken: session.accessToken,
         refreshToken: session.refreshToken,
-        user: { id: session.user.id, fullName: session.user.fullName, roles: session.user.roles },
+        user: {
+          id: session.user.id,
+          fullName: session.user.fullName,
+          roles: session.user.roles,
+          permissions: session.user.permissions,
+        },
       })
     : null;
   if (Platform.OS === "web") {
@@ -86,8 +94,9 @@ function refresh(): Promise<boolean> {
     if (!session) return false;
     const res = await send("/auth/refresh", "POST", { refreshToken: session.refreshToken }, {});
     if (res.ok) {
-      const tokens = (await res.json()) as { accessToken: string; refreshToken: string };
+      const tokens = (await res.json()) as Session;
       await saveSession({ ...session, ...tokens });
+      onRefreshed(current!);
       return true;
     }
     if (res.status === 401) {
@@ -110,9 +119,9 @@ export async function api<T>(
   if (res.status === 401 && current && !path.startsWith("/auth/") && (await refresh())) {
     res = await send(path, method, body, headers);
   }
-  const data = (await res.json().catch(() => null)) as { code?: string; message?: string } | null;
+  const data = (await res.json().catch(() => null)) as { code?: string; message?: string; details?: unknown } | null;
   if (!res.ok) {
-    throw new ApiError(res.status, data?.code ?? "HTTP", data?.message ?? "İşlem tamamlanamadı. Yeniden deneyin.");
+    throw new ApiError(res.status, data?.code ?? "HTTP", data?.message ?? "İşlem tamamlanamadı. Yeniden deneyin.", data?.details);
   }
   return data as T;
 }

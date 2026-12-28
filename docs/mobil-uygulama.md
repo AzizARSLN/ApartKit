@@ -1,4 +1,4 @@
-# Doruk Park mobil uygulaması
+# Mobil uygulama
 
 Kod `mobile/` klasöründe. Tek kod, iki telefon: iOS ve Android (Expo / React Native).
 Sakin ve yönetici aynı uygulamaya girer, herkes kendi ekranlarını görür.
@@ -22,13 +22,40 @@ Sakin ve yönetici aynı uygulamaya girer, herkes kendi ekranlarını görür.
 
 Uygulamada gecikme faizi gösterilmez, yalnızca ana borç görünür.
 
-## Sakin nasıl girer
+## Kim nasıl girer
 
-1. Yönetici, panelde Sakinler ekranından ya da uygulamada Daireler'den **Giriş kodu ver**'e basar.
-2. Kodu sakine gönderir. Kod 7 gün geçerlidir ve bir kez kullanılır.
-3. Sakin uygulamada **Kodum var**'a dokunur, telefonunu yazar, şifresini kendisi belirler.
+**Bütün daireler için:** panelde Site > Giriş hesapları. Kodu olmayanlar seçili gelir, **kod ver** deyince herkes için
+tek kullanımlık kod hazırlanır. Kâğıtları yazdırıp dairelere dağıtın. Kodlar 30 gün geçerlidir.
 
-Şifresini unutan sakine yeni kod verilir.
+**Tek sakin için:** Sakinler ekranından ya da uygulamada Daireler'den **Giriş kodu ver**. Kod 7 gün geçerlidir.
+
+Sakin uygulamada **Kodum var**'a dokunur, telefonunu yazar, şifresini kendisi belirler. Şifresini unutana yeni kod verilir.
+
+Yetki elle verilmez, kayıttan gelir ve her oturum yenilemesinde güncellenir:
+
+| Kayıt | Gördüğü |
+| --- | --- |
+| Kat maliki ya da kiracı | Yalnızca kendi dairesi |
+| Yönetim görevi: Yönetici | Kendi dairesi ve bütün yönetim ekranları |
+| Yönetim görevi: Yönetici Yardımcısı | Kendi dairesi, kayıtlar, talepler ve duyurular |
+| Daireden ayrılan | Hiçbir şey |
+
+Muhasebe, denetçi, görevli gibi sakin olmayanlar Giriş hesapları > Yönetim ekibi'nden açılır.
+
+## Başka siteler
+
+Bir sunucu ve bir uygulama birden çok siteye hizmet eder. Uygulama, girişten sonra kişinin kendi sitesini gösterir.
+Aynı telefonla iki sitede hesabı olan kişiye hangi siteye gireceği sorulur.
+
+1. Bir kez, sunucuda sistem sahibini belirleyin:
+   `docker compose exec api npm run platform:owner -- yonetici@ornek.com`
+2. Panelden çıkıp girin. Ayarlar > Siteler'den **Yeni site** deyin; yöneticisi için giriş kodu çıkar.
+3. Yeni yönetici panelde **Kodum var** ile şifresini belirler, dairelerini ve sakinlerini ekler.
+
+Sitelerin verileri birbirinden ayrıdır. Panelde birden çok site varsa `/login?site=KOD` adresi o sitenin adını gösterir.
+
+Telefonda görünen ad ve paket kimliği `mobile/app.json` içindedir. Mağazaya çıktıktan sonra paket kimliği
+değişmez; uygulama başka sitelere de verilecekse mağazaya çıkmadan önce ortak bir ad seçin.
 
 ## Derleme
 

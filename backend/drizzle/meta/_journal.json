@@ -92,6 +92,13 @@
       "when": 1757600000000,
       "tag": "0012_resident_app",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1757700000000,
+      "tag": "0013_accounts_and_sites",
+      "breakpoints": true
     }
   ]
 }

@@ -2,8 +2,10 @@ import { and, eq, isNull } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { loadEnv } from "../../config/env.js";
 import { db } from "../../db/client.js";
-import { refreshTokens, userRoles, users } from "../../db/schema/index.js";
-import type { SystemRole } from "../../shared/auth/rbac.js";
+import { kurums, refreshTokens, userRoles, users } from "../../db/schema/index.js";
+import { permissionsForRoles, type SystemRole } from "../../shared/auth/rbac.js";
+import { AppError } from "../../shared/errors/app-error.js";
+import { syncResidentRoles } from "./resident-roles.js";
 import { hashToken, newRefreshToken } from "../../shared/utils/crypto.js";
 
 /** Sakin uygulamayı ayda bir açar; oturumu yönetim oturumundan uzun yaşar. */
@@ -26,6 +28,16 @@ export function normalizeMobile(value: string): string | null {
 
 export async function issueSession(app: FastifyInstance, user: typeof users.$inferSelect) {
   const env = loadEnv();
+  const [kurum] = await db
+    .select({ code: kurums.code, name: kurums.name, status: kurums.status })
+    .from(kurums)
+    .where(eq(kurums.id, user.tenantId))
+    .limit(1);
+  if (kurum?.status !== "ACTIVE") {
+    throw new AppError("SITE_SUSPENDED", "Bu sitenin kullanımı durdurulmuş.", 403);
+  }
+  // Taşınma, kiracı değişikliği ve yönetim görevi her oturumda yetkiye yansır
+  if (user.personId) await db.transaction((tx) => syncResidentRoles(tx, user.tenantId, user.id, user.personId!));
   const rows = await db
     .select()
     .from(userRoles)
@@ -49,7 +61,12 @@ export async function issueSession(app: FastifyInstance, user: typeof users.$inf
     tokenHash: hashToken(refreshToken),
     expiresAt: new Date(Date.now() + (residentOnly ? RESIDENT_REFRESH_MS : parseTtlToMs(env.JWT_REFRESH_TTL))),
   });
-  return { accessToken, refreshToken, user: { id: user.id, ...profile } };
+  return {
+    accessToken,
+    refreshToken,
+    user: { id: user.id, ...profile, permissions: [...permissionsForRoles(roles)] },
+    site: { code: kurum.code, name: kurum.name },
+  };
 }
 
 export async function revokeSessions(tx: Pick<typeof db, "update">, userId: number): Promise<void> {

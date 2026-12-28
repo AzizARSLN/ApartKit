@@ -1,10 +1,11 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
+import Constants from "expo-constants";
 import { useState } from "react";
 import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { useSession } from "../lib/session";
-import { Button, ErrorText, Field } from "../ui/kit";
+import { Button, ErrorText, Field, Heading } from "../ui/kit";
 import { Skyline } from "../ui/Skyline";
 import { useColors } from "../ui/theme";
 
@@ -21,8 +22,14 @@ export default function SignIn() {
     queryFn: () => api<{ name: string | null }>("/public/site"),
   });
   const submit = useMutation({
-    mutationFn: () => (withCode ? activate(code, login, password) : signIn(login, password)),
+    mutationFn: (siteCode?: string) =>
+      withCode ? activate(code, login, password) : signIn(login, password, siteCode),
   });
+  // Aynı telefon birden çok sitede kayıtlıysa sunucu, şifre doğruysa sitelerin adını verir
+  const choices =
+    submit.error instanceof ApiError && submit.error.code === "SITE_REQUIRED"
+      ? (submit.error.details as { sites: { code: string; name: string }[] }).sites
+      : [];
   const ready = login.trim().length > 4 && password.length >= 8 && (!withCode || code.replace(/\W/g, "").length === 8);
 
   return (
@@ -34,63 +41,75 @@ export default function SignIn() {
         <View style={[s.top, { paddingTop: insets.top + 36 }]}>
           <Skyline size={150} />
           <Text accessibilityRole="header" style={s.name}>
-            {site.data?.name ?? "Doruk Park Sitesi"}
+            {site.data?.name ?? Constants.expoConfig?.name}
           </Text>
         </View>
         <View style={[s.sheet, { backgroundColor: c.bg, paddingBottom: insets.bottom + 28 }]}>
-          {withCode ? (
-            <Field
-              label="Giriş kodu"
-              hint="Yöneticinizin verdiği 8 haneli kod"
-              value={code}
-              onChangeText={setCode}
-              autoCapitalize="characters"
-              autoCorrect={false}
-              maxLength={12}
-            />
-          ) : null}
-          <Field
-            label="Cep telefonu veya e-posta"
-            value={login}
-            onChangeText={setLogin}
-            autoCapitalize="none"
-            autoCorrect={false}
-            autoComplete="username"
-            textContentType="username"
-            keyboardType="email-address"
-          />
-          <Field
-            label={withCode ? "Yeni şifreniz" : "Şifre"}
-            hint={withCode ? "En az 8 karakter" : undefined}
-            value={password}
-            onChangeText={setPassword}
-            secureTextEntry
-            autoCapitalize="none"
-            autoComplete={withCode ? "new-password" : "current-password"}
-            textContentType={withCode ? "newPassword" : "password"}
-            onSubmitEditing={() => ready && submit.mutate()}
-          />
-          <ErrorText error={submit.error} />
-          <Button
-            title={withCode ? "Hesabımı aç" : "Giriş yap"}
-            disabled={!ready}
-            busy={submit.isPending}
-            onPress={() => submit.mutate()}
-          />
-          <Button
-            kind="quiet"
-            title={withCode ? "Zaten hesabım var" : "Kodum var"}
-            onPress={() => {
-              submit.reset();
-              setPassword("");
-              setWithCode(!withCode);
-            }}
-          />
-          <Text style={{ color: c.muted, fontSize: 14, lineHeight: 20 }}>
-            {withCode
-              ? "Kodunuz yoksa site yönetiminden isteyin."
-              : "İlk kez giriyorsanız ya da şifrenizi unuttuysanız yönetimden kod alıp “Kodum var”a dokunun."}
-          </Text>
+          {choices.length ? (
+            <>
+              <Heading>Hangi siteye gireceksiniz?</Heading>
+              {choices.map((choice) => (
+                <Button key={choice.code} title={choice.name} onPress={() => submit.mutate(choice.code)} />
+              ))}
+              <Button kind="quiet" title="Geri dön" onPress={() => submit.reset()} />
+            </>
+          ) : (
+            <>
+              {withCode ? (
+                <Field
+                  label="Giriş kodu"
+                  hint="Yöneticinizin verdiği 8 haneli kod"
+                  value={code}
+                  onChangeText={setCode}
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                  maxLength={12}
+                />
+              ) : null}
+              <Field
+                label="Cep telefonu veya e-posta"
+                value={login}
+                onChangeText={setLogin}
+                autoCapitalize="none"
+                autoCorrect={false}
+                autoComplete="username"
+                textContentType="username"
+                keyboardType="email-address"
+              />
+              <Field
+                label={withCode ? "Yeni şifreniz" : "Şifre"}
+                hint={withCode ? "En az 8 karakter" : undefined}
+                value={password}
+                onChangeText={setPassword}
+                secureTextEntry
+                autoCapitalize="none"
+                autoComplete={withCode ? "new-password" : "current-password"}
+                textContentType={withCode ? "newPassword" : "password"}
+                onSubmitEditing={() => ready && submit.mutate(undefined)}
+              />
+              <ErrorText error={submit.error} />
+              <Button
+                title={withCode ? "Hesabımı aç" : "Giriş yap"}
+                disabled={!ready}
+                busy={submit.isPending}
+                onPress={() => submit.mutate(undefined)}
+              />
+              <Button
+                kind="quiet"
+                title={withCode ? "Zaten hesabım var" : "Kodum var"}
+                onPress={() => {
+                  submit.reset();
+                  setPassword("");
+                  setWithCode(!withCode);
+                }}
+              />
+              <Text style={{ color: c.muted, fontSize: 14, lineHeight: 20 }}>
+                {withCode
+                  ? "Kodunuz yoksa site yönetiminden isteyin."
+                  : "İlk kez giriyorsanız ya da şifrenizi unuttuysanız yönetimden kod alıp “Kodum var”a dokunun."}
+              </Text>
+            </>
+          )}
         </View>
       </ScrollView>
     </KeyboardAvoidingView>

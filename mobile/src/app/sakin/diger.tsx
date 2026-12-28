@@ -6,7 +6,7 @@ import { useSession } from "../../lib/session";
 import { Button, Card, Heading, Row, Screen } from "../../ui/kit";
 
 export default function More() {
-  const { signOut } = useSession();
+  const { signOut, hasBothViews, showResidentView } = useSession();
   const query = useSummary();
   const site = query.data?.site;
   return (
@@ -15,6 +15,19 @@ export default function More() {
         <Row first icon="car-outline" title="Otopark" onPress={() => router.push("/otopark")} />
         <Row icon="document-text-outline" title="Yönetim kararları" onPress={() => router.push("/kararlar")} />
       </Card>
+      {hasBothViews ? (
+        <Card>
+          <Row
+            first
+            icon="grid-outline"
+            title="Yönetim ekranlarına geç"
+            onPress={() => {
+              showResidentView(false);
+              router.replace("/");
+            }}
+          />
+        </Card>
+      ) : null}
       {site && (site.phone || site.email) ? (
         <>
           <Heading>Yönetime ulaşın</Heading>

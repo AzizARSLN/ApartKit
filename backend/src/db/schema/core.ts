@@ -246,9 +246,9 @@ export const residentInvites = pgTable(
     tenantId: bigint("tenant_id", { mode: "number" })
       .notNull()
       .references(() => tenants.id),
-    personId: bigint("person_id", { mode: "number" })
-      .notNull()
-      .references(() => persons.id),
+    /** Kod ya bir sakin ya da bir yönetim hesabı içindir; biri doludur. */
+    personId: bigint("person_id", { mode: "number" }).references(() => persons.id),
+    userId: bigint("user_id", { mode: "number" }).references(() => users.id),
     codeHash: varchar("code_hash", { length: 128 }).notNull(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
     usedAt: timestamp("used_at", { withTimezone: true }),

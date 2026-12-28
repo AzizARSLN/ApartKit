@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
+import { useAuth } from "../auth/AuthContext";
 import { ListDetailLayout, ListItemButton } from "../components/ListDetailLayout";
 import { api, formatMoney } from "../lib/api";
 import { printHtmlDocument } from "../lib/printHtml";
@@ -151,6 +152,7 @@ function printResidentProfile(profile: ResidentProfile, kurumName: string): void
 }
 
 export function ResidentsPage() {
+  const { can } = useAuth();
   const qc = useQueryClient();
   const kurumQuery = useQuery({
     queryKey: ["kurum"],
@@ -679,7 +681,7 @@ export function ResidentsPage() {
           {updateMutation.isPending ? "Güncelleniyor…" : "Güncelle"}
         </button>
       </section>
-      <AppAccess key={draft.id} personId={draft.id} name={draft.firstName} />
+      {can("person:write") ? <AppAccess key={draft.id} personId={draft.id} name={draft.firstName} /> : null}
       </div>
     ) : (
       <section className="surface p-8 rise">

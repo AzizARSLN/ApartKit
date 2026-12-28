@@ -1,4 +1,4 @@
-/** Kayıtta tamamı büyük harf yazılmış site adını okunur yazar: "DORUK PARK SİTESİ" → "Doruk Park Sitesi". */
+/** Kayıtta tamamı büyük harf yazılmış site ya da kişi adını okunur yazar: "DORUK PARK SİTESİ" → "Doruk Park Sitesi". */
 export function siteTitle(name: string): string {
   const trimmed = name.trim();
   if (trimmed !== trimmed.toLocaleUpperCase("tr")) return trimmed;

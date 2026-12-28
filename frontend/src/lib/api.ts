@@ -10,6 +10,8 @@ export type AuthSession = {
     fullName: string;
     roles: string[];
     siteIds: number[];
+    /** Eski oturumlarda yoktur */
+    permissions?: string[];
   };
 };
 

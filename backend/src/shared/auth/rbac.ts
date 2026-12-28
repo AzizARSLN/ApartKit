@@ -49,6 +49,7 @@ const ROLE_PERMISSIONS: Record<SystemRole, Permission[]> = {
   SUPER_ADMIN: ALL_READ_WRITE,
   TENANT_ADMIN: ALL_READ_WRITE,
   SITE_MANAGER: [
+    Permission.TENANT_READ,
     Permission.SITE_READ,
     Permission.SITE_WRITE,
     Permission.UNIT_READ,
@@ -75,6 +76,7 @@ const ROLE_PERMISSIONS: Record<SystemRole, Permission[]> = {
     Permission.USER_MANAGE,
   ],
   ACCOUNTANT: [
+    Permission.TENANT_READ,
     Permission.SITE_READ,
     Permission.UNIT_READ,
     Permission.PERSON_READ,
@@ -93,21 +95,24 @@ const ROLE_PERMISSIONS: Record<SystemRole, Permission[]> = {
     Permission.AUDIT_READ,
   ],
   BOARD_MEMBER: [
+    Permission.TENANT_READ,
     Permission.SITE_READ,
     Permission.UNIT_READ,
     Permission.PERSON_READ,
     Permission.REPORT_FINANCE,
+    Permission.TICKET_MANAGE,
     Permission.ANNOUNCEMENT_WRITE,
     Permission.AUDIT_READ,
   ],
   AUDITOR: [
+    Permission.TENANT_READ,
     Permission.SITE_READ,
     Permission.UNIT_READ,
     Permission.PERSON_READ,
     Permission.REPORT_FINANCE,
     Permission.AUDIT_READ,
   ],
-  EMPLOYEE: [Permission.SITE_READ, Permission.TICKET_MANAGE],
+  EMPLOYEE: [Permission.TENANT_READ, Permission.SITE_READ, Permission.TICKET_MANAGE],
   // Sakin yalnızca kendi dairesini /me uçlarından görür; yönetim uçlarına izni yoktur
   OWNER: [],
   RENTER: [],

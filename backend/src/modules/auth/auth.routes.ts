@@ -1,10 +1,10 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { createLoginThrottle } from "./login-throttle.js";
 import { issueSession, normalizeMobile } from "./session.js";
 import { db } from "../../db/client.js";
-import { refreshTokens, users } from "../../db/schema/index.js";
+import { kurums, refreshTokens, users } from "../../db/schema/index.js";
 import { writeAudit } from "../../shared/audit/audit.js";
 import { authenticate, getTenantId } from "../../shared/auth/auth-guards.js";
 import { AppError } from "../../shared/errors/app-error.js";
@@ -28,6 +28,8 @@ const LoginSchema = z.object({
     ),
   password: z.string().min(8),
   tenantId: z.number().int().positive().optional(),
+  /** Aynı telefon ya da e-posta birden çok sitede kayıtlıysa hangi site */
+  siteCode: z.string().trim().max(64).transform((v) => v.toUpperCase()).optional(),
 });
 
 const RefreshSchema = z.object({
@@ -51,32 +53,35 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       );
     }
     const candidates = await db
-      .select()
+      .select({ user: users, site: { code: kurums.code, name: kurums.name } })
       .from(users)
-      .where(and(phone ? eq(users.phone, phone) : eq(users.email, body.email), eq(users.status, "ACTIVE")));
+      .innerJoin(kurums, eq(kurums.id, users.tenantId))
+      .where(
+        and(
+          phone ? eq(users.phone, phone) : eq(users.email, body.email),
+          eq(users.status, "ACTIVE"),
+          eq(kurums.status, "ACTIVE"),
+          body.tenantId != null ? eq(users.tenantId, body.tenantId) : undefined,
+          body.siteCode ? eq(sql`upper(${kurums.code})`, body.siteCode) : undefined,
+        ),
+      )
+      .limit(10);
 
-    const user =
-      body.tenantId != null
-        ? candidates.find((u) => u.tenantId === body.tenantId)
-        : candidates.length === 1
-          ? candidates[0]
-          : null;
-
-    if (!user) {
-      if (candidates.length > 1) {
-        throw new AppError("TENANT_REQUIRED", "Birden fazla tenant bulundu. tenantId gönderin.", 400, {
-          tenants: candidates.map((c) => c.tenantId),
-        });
-      }
+    const matches: typeof candidates = [];
+    for (const candidate of candidates) {
+      if (await verifyPassword(candidate.user.passwordHash, body.password)) matches.push(candidate);
+    }
+    if (matches.length === 0) {
       loginThrottle.recordFailure(throttleKey);
       throw new AppError("INVALID_CREDENTIALS", "Giriş bilgileri hatalı.", 401);
     }
-
-    const ok = await verifyPassword(user.passwordHash, body.password);
-    if (!ok) {
-      loginThrottle.recordFailure(throttleKey);
-      throw new AppError("INVALID_CREDENTIALS", "Giriş bilgileri hatalı.", 401);
+    // Site adları yalnızca şifresini doğru yazana gösterilir
+    if (matches.length > 1) {
+      throw new AppError("SITE_REQUIRED", "Birden fazla sitede hesabınız var. Birini seçin.", 409, {
+        sites: matches.map((m) => m.site),
+      });
     }
+    const { user } = matches[0];
 
     loginThrottle.clear(throttleKey);
     const session = await issueSession(app, user);

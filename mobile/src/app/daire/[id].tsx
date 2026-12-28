@@ -4,6 +4,7 @@ import { Linking, Share } from "react-native";
 import { api } from "../../lib/api";
 import { confirm } from "../../lib/confirm";
 import { date, money, period } from "../../lib/format";
+import { useSession } from "../../lib/session";
 import { useKurum } from "../../lib/staff";
 import { Body, Button, Card, CopyRow, Empty, ErrorText, Heading, Row, Screen } from "../../ui/kit";
 
@@ -21,7 +22,8 @@ export default function ResidentScreen() {
   const qc = useQueryClient();
   const siteName = useKurum().data?.name ?? "site";
   const query = useQuery({ queryKey: ["profile", id], queryFn: () => api<Profile>(`/residents/${id}/profile`) });
-  const access = useQuery({ queryKey: ["access", id], queryFn: () => api<Access>(`/residents/${id}/app-access`) });
+  const canInvite = useSession().can("person:write");
+  const access = useQuery({ queryKey: ["access", id], enabled: canInvite, queryFn: () => api<Access>(`/residents/${id}/app-access`) });
   const refresh = () => qc.invalidateQueries({ queryKey: ["access", id] });
   const invite = useMutation({
     mutationFn: () => api<{ code: string; expiresAt: string }>(`/residents/${id}/invite`, { method: "POST" }),
@@ -57,50 +59,54 @@ export default function ResidentScreen() {
             ) : null}
           </Card>
 
-          <Heading>Uygulama hesabı</Heading>
-          <Body muted>
-            {a?.active
-              ? `Kullanıyor, girişi: ${a.login ?? ""}`
-              : a?.inviteExpiresAt
-                ? `Kod verildi, henüz kullanılmadı. Son gün ${date(a.inviteExpiresAt)}.`
-                : "Hesabı yok. Kod verin, sakin kendi şifresini belirlesin."}
-          </Body>
-          {invite.data ? (
+          {canInvite ? (
             <>
-              <Card>
-                <CopyRow first label="Giriş kodu" value={invite.data.code} />
-              </Card>
-              <Button
-                title="Kodu sakine gönder"
-                icon="share-outline"
-                onPress={() =>
-                  void Share.share({
-                    message: `Merhaba ${p.person.firstName}, ${siteName} uygulamasına giriş kodunuz: ${invite.data.code}. Kod ${date(
-                      invite.data.expiresAt,
-                    )} tarihine kadar geçerli. Uygulamada "Kodum var"a dokunup şifrenizi belirleyin.`,
-                  })
-                }
-              />
+              <Heading>Uygulama hesabı</Heading>
+              <Body muted>
+                {a?.active
+                  ? `Kullanıyor, girişi: ${a.login ?? ""}`
+                  : a?.inviteExpiresAt
+                    ? `Kod verildi, henüz kullanılmadı. Son gün ${date(a.inviteExpiresAt)}.`
+                    : "Hesabı yok. Kod verin, sakin kendi şifresini belirlesin."}
+              </Body>
+              {invite.data ? (
+                <>
+                  <Card>
+                    <CopyRow first label="Giriş kodu" value={invite.data.code} />
+                  </Card>
+                  <Button
+                    title="Kodu sakine gönder"
+                    icon="share-outline"
+                    onPress={() =>
+                      void Share.share({
+                        message: `Merhaba ${p.person.firstName}, ${siteName} uygulamasına giriş kodunuz: ${invite.data.code}. Kod ${date(
+                          invite.data.expiresAt,
+                        )} tarihine kadar geçerli. Uygulamada "Kodum var"a dokunup şifrenizi belirleyin.`,
+                      })
+                    }
+                  />
+                </>
+              ) : (
+                <Button
+                  kind="quiet"
+                  title={a?.active ? "Şifre yenileme kodu ver" : "Giriş kodu ver"}
+                  busy={invite.isPending}
+                  onPress={() => invite.mutate()}
+                />
+              )}
+              {a?.active || a?.inviteExpiresAt ? (
+                <Button
+                  kind="danger"
+                  title="Erişimi kapat"
+                  busy={close.isPending}
+                  onPress={() =>
+                    confirm("Erişim kapatılsın mı?", "Sakin uygulamaya giremeyecek.", "Erişimi kapat", () => close.mutate(), true)
+                  }
+                />
+              ) : null}
+              <ErrorText error={access.error ?? invite.error ?? close.error} />
             </>
-          ) : (
-            <Button
-              kind="quiet"
-              title={a?.active ? "Şifre yenileme kodu ver" : "Giriş kodu ver"}
-              busy={invite.isPending}
-              onPress={() => invite.mutate()}
-            />
-          )}
-          {a?.active || a?.inviteExpiresAt ? (
-            <Button
-              kind="danger"
-              title="Erişimi kapat"
-              busy={close.isPending}
-              onPress={() =>
-                confirm("Erişim kapatılsın mı?", "Sakin uygulamaya giremeyecek.", "Erişimi kapat", () => close.mutate(), true)
-              }
-            />
           ) : null}
-          <ErrorText error={access.error ?? invite.error ?? close.error} />
 
           <Heading>Aylık durum</Heading>
           {p.periodSummaries.length ? (

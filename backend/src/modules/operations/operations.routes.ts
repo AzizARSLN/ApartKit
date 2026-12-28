@@ -115,6 +115,7 @@ export async function operationsRoutes(app: FastifyInstance): Promise<void> {
           /** Sakin uygulamadan açtıysa yazılan yanıtı görebilir */
           fromResident: sql<boolean>`${users.personId} IS NOT NULL`,
           createdByName: users.fullName,
+          commentCount: sql<number>`(SELECT COUNT(*)::int FROM ticket_comment c WHERE c.ticket_id = ${tickets.id})`,
         })
         .from(tickets)
         .leftJoin(units, eq(units.id, tickets.unitId))

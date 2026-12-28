@@ -12,7 +12,7 @@ import { useColors } from "../ui/theme";
 void SplashScreen.preventAutoHideAsync();
 
 function Screens() {
-  const { session, loading, isStaff } = useSession();
+  const { session, loading, isStaff, can } = useSession();
   const c = useColors();
   useEffect(() => {
     if (!loading) void SplashScreen.hideAsync();
@@ -20,7 +20,7 @@ function Screens() {
   // Giriş, çıkış ve oturumun sunucuda kapanması aynı yoldan doğru ana sayfaya gider.
   // Etki, ekran kilitleri (Protected) güncellendikten sonra çalışır.
   const pathname = usePathname();
-  const home = !session ? "/giris" : isStaff ? "/yonetim" : "/sakin";
+  const home = !session ? "/giris" : !isStaff ? "/sakin" : can("report:finance") ? "/yonetim" : "/yonetim/talepler";
   useEffect(() => {
     if (!loading && pathname === "/") router.replace(home);
   }, [loading, pathname, home]);
