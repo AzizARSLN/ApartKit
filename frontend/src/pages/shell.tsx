@@ -13,6 +13,7 @@ import {
   Megaphone,
   Moon,
   PanelLeftClose,
+  PanelLeftOpen,
   Receipt,
   Settings,
   Sun,
@@ -148,6 +149,10 @@ export function AppLayout() {
     } catch {
       // Depolama kapalıysa yalnızca bu oturumda geçerli kalır.
     }
+    // Basılan düğme kaybolduğu için odak karşılığı olan düğmeye geçer
+    window.requestAnimationFrame(() => {
+      document.querySelector<HTMLElement>(open ? ".section-head button" : ".rail-open")?.focus({ preventScroll: true });
+    });
   };
 
   const siteName = kurumQuery.data?.name ? siteTitle(kurumQuery.data.name) : "";
@@ -180,6 +185,17 @@ export function AppLayout() {
 
       <nav className="rail" aria-label="Bölümler">
         <div className="rail-sections">
+          {hasPages && !panelOpen ? (
+            <button
+              className="rail-tool rail-open"
+              type="button"
+              title="Sayfa listesini göster"
+              aria-label="Sayfa listesini göster"
+              onClick={() => showPanel(true)}
+            >
+              <PanelLeftOpen size={20} aria-hidden />
+            </button>
+          ) : null}
           {visible.map((section) => {
             const active = section.key === current.key;
             return (

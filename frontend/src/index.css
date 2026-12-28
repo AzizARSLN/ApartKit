@@ -1717,6 +1717,10 @@ table.data td.action {
   background: rgba(255, 255, 255, 0.1);
   color: #ffffff;
 }
+/* Dar ekranda sayfa listesi hep açık olduğundan düğme yalnızca geniş ekranda çıkar */
+.rail-open {
+  display: none;
+}
 .rail-link:focus-visible,
 .rail-tool:focus-visible {
   outline: 2px solid var(--lit);
@@ -1784,6 +1788,11 @@ table.data td.action {
   .rail-sections {
     grid-template-columns: 1fr;
     gap: 1rem;
+  }
+  .rail-open {
+    display: grid;
+    justify-self: center;
+    color: #ffffff;
   }
   .rail-window {
     width: 48px;
